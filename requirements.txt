@@ -1,0 +1,5 @@
+anthropic>=0.40
+streamlit>=1.36
+pydantic>=2.7
+pydantic-settings>=2.3
+python-dotenv>=1.0

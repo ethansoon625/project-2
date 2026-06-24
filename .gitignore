@@ -1,0 +1,14 @@
+# Secrets / local config
+.env
+.claude/settings.local.json
+
+# Virtualenv
+.venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS
+.DS_Store

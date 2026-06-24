@@ -1,0 +1,368 @@
+"""The mock simulation environment: an in-memory entity store + a mock tool registry.
+
+This is the deterministic heart of the harness — no LLM calls — so simulation runs
+are reproducible and the whole pipeline is unit-testable offline.
+
+* :class:`EntityStore` holds records per entity, seeded from the PD sample records and
+  overridden by a scenario's ``initial_state``. It supports query/insert/update/delete.
+* :class:`MockToolRegistry` exposes each PD tool as an Anthropic tool schema plus a
+  Python handler. Handlers are *deterministic-first*: tools bound to an entity
+  (``operation`` + ``entity``) read/write the store as real CRUD; unbound tools return
+  a deterministic templated response that echoes their inputs. Tools named in the
+  scenario's ``injected_failures`` instead return an error / empty result, which is
+  exactly what drives the exception paths.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from typing import Any
+
+from sim_harness.schema import InjectedFailure, ProcessDefinition, Scenario, Tool
+
+_LOOKUP_WORDS = ("lookup", "get", "fetch", "find", "search", "read", "retrieve", "check", "verify")
+_CREATE_WORDS = ("create", "insert", "add", "open", "register", "submit", "file")
+_UPDATE_WORDS = ("update", "modify", "set", "approve", "reject", "close", "mark", "change")
+_DELETE_WORDS = ("delete", "remove", "cancel", "void")
+_NOTIFY_WORDS = ("notify", "send", "email", "alert", "message")
+
+
+def _records_match(record: dict[str, Any], where: dict[str, Any]) -> bool:
+    """True if ``record`` satisfies every key/value in ``where`` (loose equality)."""
+    for k, v in where.items():
+        if k not in record:
+            return False
+        if record[k] == v:
+            continue
+        if str(record[k]).strip().lower() == str(v).strip().lower():
+            continue
+        return False
+    return True
+
+
+class EntityStore:
+    """In-memory record store keyed by entity name."""
+
+    def __init__(self, pd: ProcessDefinition, scenario: Scenario | None = None) -> None:
+        self._pd = pd
+        self._key: dict[str, str | None] = {e.name: e.key_field for e in pd.entities}
+        self.records: dict[str, list[dict[str, Any]]] = {}
+        seed = scenario.initial_state if scenario else {}
+        for entity in pd.entities:
+            if entity.name in seed:
+                self.records[entity.name] = copy.deepcopy(seed[entity.name])
+            else:
+                self.records[entity.name] = copy.deepcopy(entity.sample_records)
+
+    def query(self, entity: str, where: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        rows = self.records.get(entity, [])
+        if not where:
+            return [copy.deepcopy(r) for r in rows]
+        return [copy.deepcopy(r) for r in rows if _records_match(r, where)]
+
+    def insert(self, entity: str, record: dict[str, Any]) -> dict[str, Any]:
+        self.records.setdefault(entity, []).append(copy.deepcopy(record))
+        return copy.deepcopy(record)
+
+    def update(self, entity: str, where: dict[str, Any], changes: dict[str, Any]) -> int:
+        n = 0
+        for r in self.records.get(entity, []):
+            if _records_match(r, where):
+                r.update(changes)
+                n += 1
+        return n
+
+    def delete(self, entity: str, where: dict[str, Any]) -> int:
+        rows = self.records.get(entity, [])
+        keep = [r for r in rows if not _records_match(r, where)]
+        n = len(rows) - len(keep)
+        self.records[entity] = keep
+        return n
+
+    def snapshot(self) -> dict[str, list[dict[str, Any]]]:
+        return copy.deepcopy(self.records)
+
+
+@dataclass
+class ToolOutcome:
+    """The result of a tool call: a JSON-serializable payload + an error flag."""
+
+    content: Any
+    is_error: bool = False
+
+
+@dataclass
+class ToolDescriptor:
+    """A UI-facing description of one tool the agent can see, for the env preview."""
+
+    name: str
+    category: str
+    behavior: str
+    entity: str | None = None
+    failure: str | None = None  # injected-failure note for the current scenario, if any
+
+
+def _infer_operation(tool: Tool) -> str | None:
+    """Best-effort operation from the tool name when the PD didn't set one."""
+    if tool.operation:
+        return tool.operation
+    name = tool.name.lower()
+    for words, op in (
+        (_CREATE_WORDS, "create"),
+        (_UPDATE_WORDS, "update"),
+        (_DELETE_WORDS, "delete"),
+        (_NOTIFY_WORDS, "notify"),
+        (_LOOKUP_WORDS, "lookup"),
+    ):
+        if any(w in name for w in words):
+            return op
+    return None
+
+
+class MockToolRegistry:
+    """Builds Anthropic tool schemas and dispatches calls against an EntityStore."""
+
+    _PARAM_JSON_TYPES = {
+        "string": "string",
+        "number": "number",
+        "integer": "integer",
+        "boolean": "boolean",
+        "object": "object",
+        "array": "array",
+    }
+
+    def __init__(
+        self,
+        pd: ProcessDefinition,
+        store: EntityStore,
+        scenario: Scenario | None = None,
+        restrict_to_defined_tools: bool = False,
+    ):
+        # Lazy import breaks the mock_env <-> control_tools/platform_tools cycle (those
+        # modules import ToolOutcome / _infer_operation / _compare from here).
+        from sim_harness.control_tools import ControlToolset
+        from sim_harness.platform_tools import PlatformToolset
+
+        self._pd = pd
+        self._store = store
+        self._tools = {t.name: t for t in pd.tools}
+        self._failures: dict[str, InjectedFailure] = {}
+        if scenario:
+            self._failures = {f.tool: f for f in scenario.injected_failures}
+        # When restricted, the agent is offered ONLY the process's own (file-defined) tools;
+        # the built-in control/platform tools are neither advertised nor reserved.
+        self._restrict = restrict_to_defined_tools
+        self._control = ControlToolset(pd, store)
+        self._control_names = self._control.tool_names()
+        self._platform = PlatformToolset(pd, store)
+        self._platform_names = self._platform.tool_names()
+        # Reserved built-in names take precedence over (and shadow) same-named PD tools —
+        # except in restricted mode, where no built-ins are offered so nothing is reserved.
+        self._reserved = set() if self._restrict else (self._control_names | self._platform_names)
+
+    # ----- Anthropic schemas ----------------------------------------------
+
+    def anthropic_tools(self) -> list[dict[str, Any]]:
+        # PD tools that collide with a reserved built-in name are shadowed (none reserved
+        # in restricted mode).
+        pd_tools = [self._tool_schema(t) for t in self._pd.tools if t.name not in self._reserved]
+        if self._restrict:
+            return pd_tools
+        # Built-in tools first; then the process's own tools.
+        return self._control.schemas() + self._platform.schemas() + pd_tools
+
+    def _tool_schema(self, tool: Tool) -> dict[str, Any]:
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for p in tool.parameters:
+            properties[p.name] = {
+                "type": self._PARAM_JSON_TYPES.get(p.type, "string"),
+                "description": p.description,
+            }
+            if p.required:
+                required.append(p.name)
+        desc = tool.description
+        if tool.returns:
+            desc = f"{desc}\nReturns: {tool.returns}"
+        return {
+            "name": tool.name,
+            "description": desc,
+            "input_schema": {"type": "object", "properties": properties, "required": required},
+        }
+
+    # ----- catalog (UI environment preview) --------------------------------
+
+    def catalog(self) -> list[ToolDescriptor]:
+        """Describe every tool the agent sees, grouped for the environment preview.
+
+        Order: process-control tools, always-on platform tools, then the process's own
+        tools (with their read/write behavior and any injected fault for this scenario).
+        """
+        out: list[ToolDescriptor] = []
+        if not self._restrict:
+            for name, behavior in self._control.describe():
+                out.append(ToolDescriptor(name=name, category="Process control", behavior=behavior))
+            for name, category, behavior in self._platform.describe():
+                out.append(ToolDescriptor(name=name, category=category, behavior=behavior))
+        for t in self._pd.tools:
+            if t.name in self._reserved:
+                continue  # shadowed by a built-in of the same name
+            failure = self._failures.get(t.name)
+            note = None
+            if failure is not None:
+                note = (f"forced to error: {failure.message}" if failure.mode == "error"
+                        else f"forced to return no data: {failure.message}")
+            out.append(ToolDescriptor(
+                name=t.name, category="Process tool",
+                behavior=self._pd_tool_behavior(t), entity=t.entity, failure=note))
+        return out
+
+    def _pd_tool_behavior(self, tool: Tool) -> str:
+        """Plain-English account of what a PD tool does when the agent calls it."""
+        if tool.entity and tool.entity in self._store.records:
+            op = _infer_operation(tool)
+            verb = {
+                "lookup": f"reads matching {tool.entity} records from the store",
+                "create": f"inserts a new {tool.entity} record into the store",
+                "update": f"updates matching {tool.entity} records in the store",
+                "delete": f"deletes matching {tool.entity} records from the store",
+            }.get(op or "")
+            if verb:
+                return verb
+            # compute/notify on an entity: a deterministic response shaped by its output fields.
+            return f"operates on the {tool.entity} record store"
+        if tool.returns_fields:
+            return ("returns a deterministic response shaped like its declared output fields"
+                    + (f" ({tool.returns})" if tool.returns else ""))
+        return (f"returns a canned response echoing its inputs"
+                + (f" ({tool.returns})" if tool.returns else ""))
+
+    # ----- dispatch --------------------------------------------------------
+
+    def dispatch(self, name: str, tool_input: dict[str, Any]) -> ToolOutcome:
+        # Built-in control + platform tools are always reliable (no injected faults) and
+        # take precedence over any same-named PD tool.
+        if name in self._control_names:
+            return self._control.dispatch(name, tool_input)
+        if name in self._platform_names:
+            return self._platform.dispatch(name, tool_input)
+
+        tool = self._tools.get(name)
+        if tool is None:
+            return ToolOutcome({"error": f"unknown tool '{name}'"}, is_error=True)
+
+        failure = self._failures.get(name)
+        if failure is not None:
+            if failure.mode == "error":
+                return ToolOutcome({"error": failure.message}, is_error=True)
+            return ToolOutcome({"result": [], "note": failure.message})  # empty
+
+        # Entity-bound tools run real CRUD against the store; everything else returns a
+        # deterministic response shaped by the tool's declared output fields.
+        if tool.entity and tool.entity in self._store.records:
+            return self._dispatch_crud(tool, tool_input)
+        return self._dispatch_templated(tool, tool_input)
+
+    def _dispatch_crud(self, tool: Tool, args: dict[str, Any]) -> ToolOutcome:
+        entity = tool.entity
+        key_field = next((e.key_field for e in self._pd.entities if e.name == entity), None)
+        op = _infer_operation(tool)
+
+        if op == "lookup":
+            where = {k: v for k, v in args.items() if v is not None}
+            rows = self._store.query(entity, where)
+            if not rows:
+                return ToolOutcome({"result": [], "note": f"no {entity} record matched {where}"})
+            return ToolOutcome({"result": rows})
+
+        if op == "create":
+            record = dict(args)
+            # A server-assigned key (e.g. request_id) isn't a caller input, so a create that
+            # omits it would insert an unkeyed record that no later lookup/update-by-key could
+            # ever match — silently making create-then-update flows unwinnable. Mint a
+            # deterministic id when the key is absent, and return it so the agent can reuse it.
+            if key_field and not record.get(key_field):
+                record[key_field] = self._generate_key(entity, key_field)
+            self._store.insert(entity, record)
+            return ToolOutcome({"status": "created", "entity": entity, "record": record})
+
+        if op == "update":
+            where = self._key_filter(args, key_field)
+            changes = {k: v for k, v in args.items() if k not in where}
+            n = self._store.update(entity, where, changes)
+            if n == 0:
+                return ToolOutcome(
+                    {"error": f"no {entity} record matched {where} to update"}, is_error=True
+                )
+            return ToolOutcome({"status": "updated", "entity": entity, "matched": n, "changes": changes})
+
+        if op == "delete":
+            where = self._key_filter(args, key_field)
+            n = self._store.delete(entity, where)
+            return ToolOutcome({"status": "deleted", "entity": entity, "matched": n})
+
+        # compute / notify / unknown -> the templated, output-schema-shaped response.
+        return self._dispatch_templated(tool, args)
+
+    def _generate_key(self, entity: str, key_field: str) -> str:
+        """Mint a deterministic, collision-free id for a created record's missing key.
+
+        ``{ENTITY}-{n}`` with n the lowest positive integer not already used by an existing
+        record's key value — deterministic so runs stay reproducible.
+        """
+        existing = {r.get(key_field) for r in self._store.records.get(entity, [])}
+        prefix = "".join(ch for ch in entity.upper() if ch.isalnum()) or "REC"
+        n = 1
+        while f"{prefix}-{n}" in existing:
+            n += 1
+        return f"{prefix}-{n}"
+
+    def _key_filter(self, args: dict[str, Any], key_field: str | None) -> dict[str, Any]:
+        if key_field and key_field in args:
+            return {key_field: args[key_field]}
+        # Fall back to any id-like arg, else everything.
+        for k, v in args.items():
+            if k.endswith("_id") or k == "id":
+                return {k: v}
+        return dict(args)
+
+    def _dispatch_templated(self, tool: Tool, args: dict[str, Any]) -> ToolOutcome:
+        """Deterministic canned response for tools with no real capability backend.
+
+        If the tool declares output fields (``returns_fields``), the response is shaped like
+        them — a success unless a field clearly denotes an error — so e.g. an authentication
+        tool returns ``{authenticated: true, session_token: ...}`` instead of a generic echo.
+        """
+        if tool.returns_fields:
+            content = {f: self._synth_output(f, t, tool) for f, t in tool.returns_fields.items()}
+            content.setdefault("status", "ok")
+            return ToolOutcome(content)
+        return ToolOutcome(
+            {
+                "status": "ok",
+                "tool": tool.name,
+                "echo": dict(args),
+                "note": tool.returns or "completed",
+            }
+        )
+
+    @staticmethod
+    def _synth_output(field: str, json_type: str, tool: Tool) -> Any:
+        """A deterministic placeholder value for one declared output field (success-shaped)."""
+        fl = field.lower()
+        if json_type == "boolean":
+            # Error/negative flags resolve False; affirmative flags (authenticated, valid…) True.
+            return not any(w in fl for w in ("error", "fail", "denied", "invalid", "missing"))
+        if json_type in ("number", "integer"):
+            return 0
+        if json_type == "array":
+            return []
+        if json_type == "object":
+            return {}
+        # string
+        if "error" in fl or "message" in fl:
+            return ""
+        if fl.endswith("token") or fl.endswith("_id") or fl == "id" or "session" in fl:
+            return f"{tool.name.upper()}-1"
+        return "ok"

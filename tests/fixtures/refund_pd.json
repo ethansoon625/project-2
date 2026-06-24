@@ -1,0 +1,126 @@
+{
+  "name": "Customer Refund Processing",
+  "domain": "ecommerce support",
+  "description": "Verify a refund request, check policy, issue the refund, and notify the customer.",
+  "skills": [
+    {"name": "Refund policy knowledge", "description": "Knows the refund eligibility window and rules."}
+  ],
+  "entities": [
+    {
+      "name": "Order",
+      "description": "A customer order.",
+      "fields": ["order_id", "status", "amount", "days_since_purchase"],
+      "key_field": "order_id",
+      "sample_records": [
+        {"order_id": "ORD-1", "status": "fulfilled", "amount": 50, "days_since_purchase": 10}
+      ]
+    },
+    {
+      "name": "Refund",
+      "description": "A refund issued against an order.",
+      "fields": ["refund_id", "order_id", "amount", "status"],
+      "key_field": "refund_id",
+      "sample_records": []
+    }
+  ],
+  "tools": [
+    {
+      "name": "lookup_order",
+      "description": "Look up an order by id.",
+      "parameters": [{"name": "order_id", "type": "string", "description": "Order id", "required": true}],
+      "returns": "The order record.",
+      "entity": "Order",
+      "operation": "lookup"
+    },
+    {
+      "name": "check_refund_policy",
+      "description": "Check whether the order is within the refund window.",
+      "parameters": [{"name": "days_since_purchase", "type": "integer", "description": "Days elapsed", "required": true}],
+      "returns": "eligible true/false",
+      "operation": "compute"
+    },
+    {
+      "name": "issue_refund",
+      "description": "Issue a refund for an order.",
+      "parameters": [
+        {"name": "refund_id", "type": "string", "description": "New refund id", "required": true},
+        {"name": "order_id", "type": "string", "description": "Order id", "required": true},
+        {"name": "amount", "type": "number", "description": "Refund amount", "required": true}
+      ],
+      "returns": "The created refund.",
+      "entity": "Refund",
+      "operation": "create"
+    },
+    {
+      "name": "notify_customer",
+      "description": "Notify the customer about the refund outcome.",
+      "parameters": [
+        {"name": "order_id", "type": "string", "description": "Order id", "required": true},
+        {"name": "message", "type": "string", "description": "Message body", "required": true}
+      ],
+      "returns": "ok",
+      "operation": "notify"
+    }
+  ],
+  "decisions": [
+    {
+      "id": "dec_eligible",
+      "name": "Refund eligible?",
+      "question": "Is the order within the refund window?",
+      "branches": [
+        {"outcome": "eligible", "next_step_id": "step_issue_refund"},
+        {"outcome": "not_eligible", "next_step_id": null}
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "step_verify_order",
+      "name": "Verify order",
+      "description": "Look up the order and confirm it exists and is fulfilled.",
+      "actor": "agent",
+      "input_entities": ["Order"],
+      "output_entities": [],
+      "tools": ["lookup_order"],
+      "skills": [],
+      "decision_id": null,
+      "next_step_ids": ["step_check_policy"]
+    },
+    {
+      "id": "step_check_policy",
+      "name": "Check refund policy",
+      "description": "Determine whether the order is within the refund window.",
+      "actor": "agent",
+      "input_entities": ["Order"],
+      "output_entities": [],
+      "tools": ["check_refund_policy"],
+      "skills": ["Refund policy knowledge"],
+      "decision_id": "dec_eligible",
+      "next_step_ids": ["step_issue_refund"]
+    },
+    {
+      "id": "step_issue_refund",
+      "name": "Issue refund",
+      "description": "Create the refund record.",
+      "actor": "agent",
+      "input_entities": ["Order"],
+      "output_entities": ["Refund"],
+      "tools": ["issue_refund"],
+      "skills": [],
+      "decision_id": null,
+      "next_step_ids": ["step_notify"]
+    },
+    {
+      "id": "step_notify",
+      "name": "Notify customer",
+      "description": "Tell the customer the refund was issued.",
+      "actor": "agent",
+      "input_entities": [],
+      "output_entities": [],
+      "tools": ["notify_customer"],
+      "skills": [],
+      "decision_id": null,
+      "next_step_ids": []
+    }
+  ]
+}
