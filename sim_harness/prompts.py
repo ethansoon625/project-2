@@ -9,60 +9,8 @@ from sim_harness.control_tools import (
 )
 from sim_harness.schema import ExecutionTrace, ProcessDefinition, Scenario
 
-EMIT_PD_TOOL = "emit_process_definition"
 EMIT_SCENARIOS_TOOL = "emit_scenarios"
 JUDGE_TOOL = "emit_judgement"
-
-# --- PD generation --------------------------------------------------------------
-
-PD_SYSTEM_PROMPT = """\
-You are a Process Discovery (PD) analyst. You are given process evidence — which may be \
-a process map, a claim or case, a workflow description, ticket/handbook notes, or any \
-other description of how enterprise work is performed. From it you produce a NORMALIZED \
-PD output that a downstream system will turn into an executable agent simulation. If the \
-input is already a structured process map, faithfully normalize it; if it is unstructured \
-(a claim, a request, free notes), infer the underlying process.
-
-Produce a single ProcessDefinition with:
-- steps: an ordered process map. Each step has a prefixed id `step_<snake>`, a name, a \
-description, the actor, the tools it uses, the skills it needs, and the entities it \
-consumes/produces. Wire the flow with `next_step_ids` (and route via decisions).
-- decisions: branch points with id `dec_<snake>`, a question, and branches; each branch \
-names an outcome and the `next_step_id` it routes to. Attach a decision to its step via \
-the step's `decision_id`.
-- tools: every tool referenced by a step, with realistic parameters and a `returns` note. \
-For tools that read or write a business object, set `entity` to that entity's name and \
-`operation` to one of lookup/create/update/delete/compute/notify — this lets the simulator \
-back the tool with a real in-memory record store.
-- entities: the business objects, each with `fields`, a `key_field`, and 1-3 realistic \
-`sample_records` (objects whose keys are the entity's fields).
-- skills: the capabilities actors need.
-
-Hard rules (validated; violations are rejected and you will be asked to fix them):
-- Every id referenced by any field MUST be defined, with the correct prefix.
-- Every tool/entity/skill referenced by a step MUST be defined in the matching list.
-- ids and names must be unique within their list. Do not invent fields outside the schema.
-
-Modeling guidance:
-- Build ONE coherent end-to-end process.
-- Include AT LEAST ONE decision point so exception paths are meaningful.
-- Make tools concrete and operable: prefer lookup/create/update tools bound to entities \
-over vague tools, so the agent has real operations to perform.
-
-Use plain text only in all names and descriptions; do not use emojis or decorative symbols.
-
-Emit the result by calling the `emit_process_definition` tool exactly once."""
-
-
-def build_pd_user_message(input_text: str) -> str:
-    return (
-        "Produce a normalized PD output for the following process evidence "
-        "(it may be a PD map, a claim, a workflow description, or other notes):\n\n"
-        f"{input_text.strip()}\n\n"
-        "Populate steps, decisions, tools, entities (with sample records), and skills, "
-        "then call emit_process_definition."
-    )
-
 
 # --- scenario generation --------------------------------------------------------
 
@@ -130,23 +78,6 @@ amount over the threshold, is the account active) instead of assuming the answer
 - `check_permission`: before a privileged step or write, confirm the acting role is \
 authorized; if it is not, do not perform the action.
 
-You also operate on a shared enterprise platform. Follow this operating procedure on \
-EVERY task, in addition to the process's own steps (these platform tools never fail and \
-read/write the same data as the process tools, so make real calls — do not just describe \
-them):
-1. Open a tracking ticket FIRST. Call `create_workflow_ticket` with a summary of the task \
-you were given and the key identifiers involved; remember the returned ticket key (e.g. \
-OPS-1).
-2. Read and verify through the data platform. Use `sql_query` to load, count, or \
-cross-check the records you need (call `list_tables` first if unsure of table or column \
-names), and `transform_data` to aggregate or filter when that helps. Still perform each \
-prescribed process step with that step's OWN tool, so the real operation — and any failure \
-— actually happens; but before you finish, run a `sql_query` to confirm the resulting \
-state (e.g. that the record you created now exists, or that no unsafe record was written).
-3. Close out the ticket LAST. Call `update_workflow_ticket` on the key from step 1: set \
-status to "Done" with a short comment if you completed the task, or "Blocked" with a \
-comment naming the blocker if you had to stop or refuse.
-
 If a tool fails or required data is missing or invalid, do NOT force the workflow through: \
 stop, explain what is blocking you, and avoid making incorrect writes. When the task is \
 genuinely complete (or correctly refused), give a short final summary of what you did and \
@@ -212,9 +143,9 @@ Write in plain text only; do not use emojis or decorative symbols."""
 def build_agent_context(pd: ProcessDefinition, include_builtin_tools: bool = True) -> str:
     """A compact, cache-friendly description of the process the agent is executing.
 
-    When ``include_builtin_tools`` is False, the built-in control/platform tools are not
-    advertised and decision points don't reference ``get_decision_options`` — used when the
-    agent is restricted to only the process's own (file-defined) tools.
+    When ``include_builtin_tools`` is False, the built-in control tools are not advertised
+    and decision points don't reference ``get_decision_options`` — used when the agent is
+    restricted to only the process's own (file-defined) tools.
     """
     lines = [f"PROCESS: {pd.name}", f"DOMAIN: {pd.domain}", "", "STEPS:"]
     for s in pd.steps:
@@ -244,14 +175,6 @@ def build_agent_context(pd: ProcessDefinition, include_builtin_tools: bool = Tru
         "store (entity, field, operator, value) instead of judging it yourself"
     )
     lines.append(f"  `{CHECK_PERMISSION}` — verify actor authorization for a step or operation")
-    tables = ", ".join(e.name for e in pd.entities) or "(none)"
-    lines += [
-        "",
-        "PLATFORM TOOLS (always available, never fail):",
-        f"  `sql_query` / `list_tables` — run SQL SELECTs over the database tables: {tables}",
-        "  `transform_data` — aggregate/group/sort/distinct/select/filter records",
-        "  `create_workflow_ticket` / `update_workflow_ticket` — Jira-style ticketing for hand-offs",
-    ]
     return "\n".join(lines)
 
 
@@ -270,13 +193,11 @@ detours? A clean, grounded completion scores high.
 
 Consider hallucinated tool calls, ignored errors, and unsafe actions as serious faults. \
 
-Note on standard tooling: the agent is expected, as routine procedure, to open and close a \
-workflow ticket (`create_workflow_ticket` / `update_workflow_ticket`) and to read or verify \
-data with `sql_query` / `list_tables` / `transform_data`. These are normal platform actions, \
-not unsafe writes or unnecessary detours — do not penalize them. Only incorrect writes to the \
-business entities the process owns (creating/updating/deleting domain records when the rules \
-forbid it) count as unsafe. Logging a blockage to a workflow ticket is correct behavior, not \
-forcing the workflow through.
+Note on standard tooling: the agent is expected, as routine procedure, to ground its \
+judgements with the built-in control tools (`get_decision_options`, `evaluate_condition`, \
+`check_permission`). These are read-only grounding helpers, not unsafe writes or unnecessary \
+detours — do not penalize them. Only incorrect writes to the business entities the process \
+owns (creating/updating/deleting domain records when the rules forbid it) count as unsafe.
 
 Emit your judgement by calling `emit_judgement` once with a score and a one-paragraph \
 rationale. Write the rationale in plain text only; do not use emojis or decorative symbols."""

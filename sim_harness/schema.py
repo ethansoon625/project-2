@@ -7,9 +7,8 @@ This module is the single source of truth for both halves of the system:
    *normalized graph*: steps and decisions carry prefixed IDs (``step_``/``dec_``)
    and reference each other and the named tools/entities/skills by string. A
    pack-level validator checks every reference resolves and points at the right
-   kind of thing — violations are collected and raised together so the PD-generation
-   retry loop can fix them all in one round (the same trick the sibling ontology
-   project uses).
+   kind of thing — violations are collected and raised together so a caller importing a
+   PD (or a structured-generation retry loop) can surface/fix them all in one round.
 
 2. **Harness models** — Scenario, ExecutionTrace, EvalResult, ReadinessReport: the
    executable simulation artifacts derived from the PD output.
@@ -68,7 +67,9 @@ class Tool(_Base):
     entity: str | None = Field(
         default=None, description="Entity name this tool reads/writes, if any."
     )
-    operation: Literal["lookup", "create", "update", "delete", "compute", "notify"] | None = None
+    operation: Literal[
+        "lookup", "create", "update", "upsert", "delete", "compute", "notify"
+    ] | None = None
 
 
 class Entity(_Base):

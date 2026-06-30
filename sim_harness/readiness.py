@@ -120,15 +120,15 @@ def _missing_signals(results: list[tuple[Scenario, EvalResult]]) -> list[str]:
 def _writable_fields(pd: ProcessDefinition, entity: str | None) -> set[str]:
     """Field names any create/update tool bound to ``entity`` can actually write.
 
-    A tool writes a field only if it's a create/update on that entity and the field is one
-    of the tool's parameters — so an ``expect`` on a field outside this set is a state no
+    A tool writes a field only if it's a create/update/upsert on that entity and the field is
+    one of the tool's parameters — so an ``expect`` on a field outside this set is a state no
     run can ever reach, regardless of agent behavior.
     """
     fields: set[str] = set()
     if not entity:
         return fields
     for t in pd.tools:
-        if t.entity == entity and t.operation in ("create", "update"):
+        if t.entity == entity and t.operation in ("create", "update", "upsert"):
             fields.update(p.name for p in t.parameters)
     return fields
 

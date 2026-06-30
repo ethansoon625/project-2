@@ -14,7 +14,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from sim_harness import llm
 from sim_harness.config import get_settings
 from sim_harness.control_tools import CONTROL_TOOL_NAMES
-from sim_harness.platform_tools import PLATFORM_TOOL_NAMES
 from sim_harness.prompts import (
     EMIT_SCENARIOS_TOOL,
     SCENARIO_SYSTEM_PROMPT,
@@ -42,7 +41,7 @@ def build_scenarios(
     """Generate and PD-reconcile a set of scenarios for the given process.
 
     When ``restrict_to_defined_tools`` is True, expected tool calls are reconciled against
-    only the process's own tools (the built-in control/platform tools aren't available to
+    only the process's own tools (the built-in control tools aren't available to
     the agent, so they're never valid expectations).
     """
     settings = get_settings()
@@ -70,12 +69,12 @@ def _reconcile(
     step_ids = {s.id for s in pd.steps}
     tool_names = {t.name for t in pd.tools}
     entity_names = {e.name for e in pd.entities}
-    # Control + platform tools are valid expected calls even though they aren't PD tools —
+    # Control tools are valid expected calls even though they aren't PD tools —
     # unless the agent is restricted to only the process's own tools.
     if restrict_to_defined_tools:
         callable_names = tool_names
     else:
-        callable_names = tool_names | set(CONTROL_TOOL_NAMES) | PLATFORM_TOOL_NAMES
+        callable_names = tool_names | set(CONTROL_TOOL_NAMES)
 
     scenario.expected_step_ids = [s for s in scenario.expected_step_ids if s in step_ids]
     scenario.expected_tool_calls = [t for t in scenario.expected_tool_calls if t in callable_names]

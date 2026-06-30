@@ -42,7 +42,7 @@ def run_scenario(
     ``on_event`` is called for each event as it happens (used by the UI for live
     streaming). The returned store is the final state the evaluator checks. When
     ``restrict_to_defined_tools`` is True the agent is offered ONLY the process's own
-    (file-defined) tools — the built-in control/platform tools are withheld.
+    (file-defined) tools — the built-in control tools are withheld.
     """
     settings = get_settings()
     client = client or llm.get_client(api_key)

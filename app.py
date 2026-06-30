@@ -1,9 +1,9 @@
 """Browser app for the Agent Simulation Harness for Process Discovery.
 
-Flow: provide process input (a PD map, a claim, or any process evidence) -> synthesize a
-normalized PD output -> build simulation scenarios -> run an LLM agent (with live traces)
--> evaluate -> automation-readiness report that contrasts the original input with where
-the agent can improve. Artifacts are carried between stages in ``st.session_state``.
+Flow: upload a process_definition.json (optionally an all_map.json; tools/entities come from
+the bundled global_catalog.json) -> build simulation scenarios -> run an LLM agent (with live
+traces) -> evaluate -> automation-readiness report that contrasts the original input with
+where the agent can improve. Artifacts are carried between stages in ``st.session_state``.
 
 The Anthropic API key and model selection are read from the backend (env / .env / config);
 they are intentionally not exposed in the UI.
@@ -31,8 +31,8 @@ from sim_harness.readiness import DIMENSION_WEIGHTS, build_readiness
 from sim_harness.scenario_builder import build_scenarios
 from sim_harness.schema import (
     EvalResult,
+    ExecutionTrace,
     PDReferentialError,
-    ProcessDefinition,
     ToolCallCheck,
     TraceEvent,
 )
@@ -742,8 +742,8 @@ with st.sidebar:
     restrict_tools = st.checkbox(
         "Only file-defined tools", value=True,
         help="The agent may call ONLY the tools defined in the uploaded files. The built-in "
-             "control/platform helpers (get_decision_options, sql_query, create_workflow_ticket, "
-             "…) are withheld. Turn off to give the agent those built-ins too.")
+             "control helpers (get_decision_options, evaluate_condition, check_permission) are "
+             "withheld. Turn off to give the agent those built-ins too.")
     use_llm_judge = st.checkbox("LLM judge and narrative", value=True)
     inject_demo_fail = st.checkbox("Add a failing demo assertion (debug)", value=False,
                                    help="Appends one deliberately-wrong tool-call assertion to "
@@ -754,8 +754,8 @@ with st.sidebar:
 
 st.title("Agent Simulation Harness for Process Discovery")
 st.write(
-    "Provide process evidence, synthesize a normalized Process Discovery output, simulate "
-    "an LLM agent executing it, and measure how ready the process is for automation."
+    "Upload a Process Discovery export (JSON), simulate an LLM agent executing it, and "
+    "measure how ready the process is for automation."
 )
 
 if not key_ok:
@@ -767,21 +767,17 @@ if not key_ok:
 
 
 st.subheader("1. Process input")
-st.caption("Drop a Process Discovery export. For the product artifacts, upload all three "
-           "together — `process_definition.json` (the workflow graph), `global_catalog.json` "
-           "(the real tool/entity/skill definitions the steps reference by id), and the mined "
-           "`all_map.json` — and they're combined into one process: the definition + catalog "
-           "give structure and the defined tools, the map layers in mined durations, friction, "
-           "and insights. The legacy camelCase `process_definition.json`/`process_map.json` "
-           "exports and native PD outputs still work too.")
+st.caption("Drop a `process_definition.json` Process Discovery export (its workflow graph) — "
+           "optionally alongside an `all_map.json` for mined statistics. The `global_catalog.json` "
+           "is bundled with the harness, so you don't need to upload it: its defined tools and "
+           "entities are resolved automatically.")
 uploaded = st.file_uploader(
     "Process input",
     type=["json"],
     label_visibility="collapsed",
     accept_multiple_files=True,
-    help="Process Discovery exports: process_definition.json + global_catalog.json + "
-    "all_map.json (snake_case product artifacts), the legacy process_definition.json / "
-    "process_map.json, or a native PD output (steps, decisions, tools, entities, skills).",
+    help="Upload a process_definition.json (must contain workflow_steps). Add an all_map.json / "
+    "process_map.json for mined stats. The global_catalog is bundled and applied automatically.",
 )
 _file_id = ",".join(sorted(f.file_id for f in uploaded)) if uploaded else None
 if uploaded and _file_id != SS.input_file_id:
@@ -798,6 +794,112 @@ if uploaded and _file_id != SS.input_file_id:
             st.error(f"The converted process failed integrity checks:\n\n{exc}")
         except (ValidationError, ValueError) as exc:
             st.error(f"This isn't a recognized Process Discovery export:\n\n{exc}")
+
+# --- pipeline steps (shared by the per-stage buttons and the end-to-end runner) ---
+# Each step does its work, writes its artifact into session_state, and invalidates the
+# downstream artifacts. The per-stage buttons run one step; the end-to-end runner chains
+# all four, feeding each result into the next.
+
+
+def _build_scenarios_step(pd):
+    scenarios = build_scenarios(
+        pd, n_exceptions=n_exceptions, client=_client(),
+        restrict_to_defined_tools=restrict_tools,
+    )
+    if inject_demo_fail and scenarios:
+        chk = _demo_fail_check(pd)
+        if chk:
+            scenarios[0].expected_tool_args.append(chk)
+    SS.scenarios = scenarios
+    SS.runs = SS.evals = SS.readiness = None
+    SS.run_traces_html = SS.run_trace_details = None
+    return scenarios
+
+
+def _run_all_step(pd, scenarios):
+    """Run the agent autonomously on every scenario, streaming each run's tool calls live."""
+    runs, html_parts, details = [], [], []
+    for sc in scenarios:
+        label = "Happy path" if sc.type == "happy_path" else "Exception path"
+        sc_label = f"{label}: {sc.name}"
+        # A live status box streams every tool call/result as it happens and persists
+        # (collapsed) once the run finishes — so the tool-calling is visible in real time.
+        # One scenario blowing up must not abort the batch (or the downstream stages): on an
+        # unexpected error we record an error trace for it and continue with the rest.
+        try:
+            with st.status(f"Running — {sc_label}", expanded=True) as status:
+                stream = st.empty()
+                event_cards: list[str] = []
+
+                def on_event(ev: TraceEvent, _ph=stream, _cards=event_cards,
+                             _status=status, _lbl=sc_label):
+                    if ev.kind == "tool_call":
+                        _status.update(label=f"{_lbl} — calling {ev.tool_name}…")
+                    card = _event_card_html(ev)
+                    if card:
+                        _cards.append(card)
+                        _ph.markdown(_wrap_trace_html(_cards), unsafe_allow_html=True)
+
+                trace, store = run_scenario(
+                    pd, sc, client=_client(), on_event=on_event,
+                    restrict_to_defined_tools=restrict_tools,
+                )
+                status.update(
+                    label=f"{sc_label} — {len(trace.tool_calls())} tool call(s), "
+                    f"stopped: {trace.stop_reason or 'end_turn'}",
+                    state="error" if trace.error else "complete",
+                    expanded=False,
+                )
+        except Exception as exc:
+            trace = ExecutionTrace(scenario_id=sc.id)
+            trace.error = f"{type(exc).__name__}: {exc}"
+            trace.stop_reason = "error"
+            store = EntityStore(pd, sc)
+            st.error(f"Scenario '{sc.name}' failed to run — continuing with the rest.")
+            st.exception(exc)
+        html_parts.append(_trace_swimlane_html(sc_label, trace))
+        details.append((sc_label, trace))
+        runs.append((sc, trace, store))
+    SS.runs = runs
+    SS.run_traces_html = "\n".join(html_parts)
+    SS.run_trace_details = details
+    SS.evals = SS.readiness = None
+    return runs
+
+
+def _evaluate_step(pd, runs):
+    judge_client = _client() if use_llm_judge else None
+    evals = [(sc, evaluate(pd, sc, trace, store, client=judge_client))
+             for sc, trace, store in runs]
+    SS.evals = evals
+    SS.readiness = None
+    return evals
+
+
+def _readiness_step(pd, evals):
+    narrative_client = _client() if use_llm_judge else None
+    SS.readiness = build_readiness(pd, evals, client=narrative_client)
+    return SS.readiness
+
+
+def _run_entire_harness(pd):
+    """Chain every stage end-to-end: scenarios -> live agent runs -> evaluation -> readiness."""
+    st.markdown("**Designing simulation scenarios…**")
+    with st.spinner("Building scenarios"):
+        scenarios = _build_scenarios_step(pd)
+    if not scenarios:
+        st.error("No scenarios were generated — cannot continue the run.")
+        return
+    st.markdown(f"**Running the agent on {len(scenarios)} scenario(s)…**")
+    runs = _run_all_step(pd, scenarios)
+    st.markdown("**Scoring every run…**")
+    with st.spinner("Evaluating"):
+        evals = _evaluate_step(pd, runs)
+    st.markdown("**Aggregating the automation-readiness report…**")
+    with st.spinner("Building readiness report"):
+        _readiness_step(pd, evals)
+    st.success("Full harness run complete — every stage below is populated.")
+
 
 pd = SS.pd
 if pd is not None:
@@ -825,6 +927,21 @@ if pd is not None:
     with c2.expander("Skills"):
         _render_skills(pd)
 
+    st.divider()
+    st.markdown("**Run the whole harness in one go**")
+    st.caption("The agent loop runs through the entire harness end-to-end — it builds the "
+               "scenarios, runs the agent live on each, evaluates the runs, and produces the "
+               "readiness report, feeding each result into the next with no clicking through. "
+               "Every stage below fills in as it goes. (Or run the stages one at a time below.)")
+    if st.button("Run entire harness end-to-end", type="primary"):
+        try:
+            _run_entire_harness(pd)
+        except Exception as exc:
+            # Friendly message + the full traceback — this is a debug harness, so don't
+            # swallow what actually went wrong.
+            st.error(f"End-to-end run failed: {exc}")
+            st.exception(exc)
+
 # --- stage 2: scenario building -------------------------------------------------
 
 if pd is not None:
@@ -832,18 +949,10 @@ if pd is not None:
     if st.button("Build scenarios"):
         with st.spinner("Designing simulation scenarios"):
             try:
-                SS.scenarios = build_scenarios(
-                    pd, n_exceptions=n_exceptions, client=_client(),
-                    restrict_to_defined_tools=restrict_tools,
-                )
-                if inject_demo_fail and SS.scenarios:
-                    chk = _demo_fail_check(pd)
-                    if chk:
-                        SS.scenarios[0].expected_tool_args.append(chk)
-                SS.runs = SS.evals = SS.readiness = None
-                SS.run_traces_html = SS.run_trace_details = None
+                _build_scenarios_step(pd)
             except Exception as exc:
                 st.error(f"Scenario building failed: {exc}")
+                st.exception(exc)
 
 scenarios = SS.scenarios
 if scenarios:
@@ -895,50 +1004,8 @@ if scenarios:
     st.subheader("4. Run simulation")
     st.caption("Each agent runs live — watch it call its tools (and see the results) in real time.")
     if st.button("Run agent on all scenarios", type="primary"):
-        runs = []
-        html_parts: list[str] = []
-        details: list[tuple[str, object]] = []
-        for sc in scenarios:
-            label = "Happy path" if sc.type == "happy_path" else "Exception path"
-            sc_label = f"{label}: {sc.name}"
-            # A live status box streams every tool call/result as it happens and persists
-            # (collapsed) once the run finishes — so the tool-calling is visible in real time.
-            with st.status(f"Running — {sc_label}", expanded=True) as status:
-                stream = st.empty()
-                event_cards: list[str] = []
-
-                def on_event(ev: TraceEvent, _ph=stream, _cards=event_cards,
-                             _status=status, _lbl=sc_label):
-                    if ev.kind == "tool_call":
-                        _status.update(label=f"{_lbl} — calling {ev.tool_name}…")
-                    card = _event_card_html(ev)
-                    if card:
-                        _cards.append(card)
-                        _ph.markdown(_wrap_trace_html(_cards), unsafe_allow_html=True)
-
-                trace, store = run_scenario(
-                    pd, sc, client=_client(), on_event=on_event,
-                    restrict_to_defined_tools=restrict_tools,
-                )
-                status.update(
-                    label=f"{sc_label} — {len(trace.tool_calls())} tool call(s), "
-                    f"stopped: {trace.stop_reason or 'end_turn'}",
-                    state="error" if trace.error else "complete",
-                    expanded=False,
-                )
-
-            sw = _trace_swimlane_html(sc_label, trace)
-            st.markdown(sw, unsafe_allow_html=True)
-            html_parts.append(sw)
-            details.append((sc_label, trace))
-            runs.append((sc, trace, store))
-        SS.runs = runs
-        SS.run_traces_html = "\n".join(html_parts)
-        SS.run_trace_details = details
-        SS.evals = SS.readiness = None
-        for sc_label, trace in details:
-            _render_trace_detail(sc_label, trace)
-    elif SS.run_traces_html:
+        _run_all_step(pd, scenarios)
+    if SS.run_traces_html:
         st.markdown(SS.run_traces_html, unsafe_allow_html=True)
         for sc_label, trace in (SS.run_trace_details or []):
             _render_trace_detail(sc_label, trace)
@@ -948,14 +1015,8 @@ if scenarios:
 if SS.runs:
     st.subheader("5. Evaluation")
     if st.button("Evaluate runs"):
-        judge_client = _client() if use_llm_judge else None
-        evals = []
         with st.spinner("Scoring runs"):
-            for sc, trace, store in SS.runs:
-                ev = evaluate(pd, sc, trace, store, client=judge_client)
-                evals.append((sc, ev))
-        SS.evals = evals
-        SS.readiness = None
+            _evaluate_step(pd, SS.runs)
 
 if SS.evals:
     for sc, ev in SS.evals:
@@ -980,9 +1041,8 @@ if SS.evals:
 if SS.evals:
     st.subheader("6. Automation-readiness report")
     if st.button("Build readiness report", type="primary"):
-        narrative_client = _client() if use_llm_judge else None
         with st.spinner("Aggregating"):
-            SS.readiness = build_readiness(pd, SS.evals, client=narrative_client)
+            _readiness_step(pd, SS.evals)
 
 rep = SS.readiness
 if rep is not None:

@@ -1,16 +1,21 @@
 """Headless end-to-end run of the harness against the live Claude API.
 
 Runs the full pipeline without Streamlit and prints a readable summary:
-  generate_pd -> build_scenarios -> run_scenario (per scenario) -> evaluate -> readiness
+  import_pd_files -> build_scenarios -> run_scenario (per scenario) -> evaluate -> readiness
+
+A workflow is supplied ONLY as JSON files — a process_definition.json (optionally with an
+all_map.json); tools/entities come from the bundled global_catalog.json.
 
 Usage:
-  python scripts/e2e_run.py ["workflow description"]
+  python scripts/e2e_run.py [process_definition.json [all_map.json ...]]
 
-Reads ANTHROPIC_API_KEY from the environment or a local .env file.
+With no arguments it falls back to the bundled global_catalog.json alone (tools + entities,
+no workflow graph). Reads ANTHROPIC_API_KEY from the environment or a local .env file.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 
 from dotenv import load_dotenv
@@ -19,15 +24,10 @@ from sim_harness import llm
 from sim_harness.agent_runner import run_scenario
 from sim_harness.config import get_settings
 from sim_harness.evaluator import evaluate
-from sim_harness.pd_generator import generate_pd
+from sim_harness.pd_map_import import import_global_catalog, import_pd_files, load_bundled_catalog
 from sim_harness.readiness import DIMENSION_WEIGHTS, build_readiness
 from sim_harness.scenario_builder import build_scenarios
 from sim_harness.schema import EvalResult
-
-DEFAULT_WORKFLOW = (
-    "Process a customer refund request: verify the order exists and is eligible, "
-    "check the refund policy window, then issue the refund and notify the customer."
-)
 
 
 def main() -> int:
@@ -37,11 +37,15 @@ def main() -> int:
         print("ERROR: ANTHROPIC_API_KEY is not set (env or .env). Aborting.")
         return 1
 
-    workflow = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_WORKFLOW
-    print(f"\n=== WORKFLOW ===\n{workflow}\n")
-
-    print("=== 1. Generating normalized PD output ===")
-    pd = generate_pd(workflow)
+    paths = sys.argv[1:]
+    print("\n=== 1. Loading normalized PD output from JSON ===")
+    if paths:
+        print(f"Files: {', '.join(paths)}")
+        datas = [json.loads(open(p, encoding="utf-8").read()) for p in paths]
+        pd = import_pd_files(datas)
+    else:
+        print("No files given — using the bundled global_catalog.json (tools + entities only).")
+        pd = import_global_catalog(load_bundled_catalog())
     print(f"Process: {pd.name}  (domain: {pd.domain})")
     print(f"  steps={len(pd.steps)} decisions={len(pd.decisions)} tools={len(pd.tools)} "
           f"entities={len(pd.entities)} skills={len(pd.skills)}")

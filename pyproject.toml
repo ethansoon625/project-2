@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-sim-harness"
+version = "0.1.0"
+description = "Agent Simulation Harness for Process Discovery"
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=0.40",
+    "streamlit>=1.36",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "python-dotenv>=1.0",
+]
+
+[tool.setuptools]
+# `sim_harness` is the importable package; `tool_tracing` is a top-level module it depends on.
+packages = ["sim_harness"]
+py-modules = ["tool_tracing"]
+
+[tool.setuptools.package-data]
+# Ship the bundled global_catalog.json (and any future package JSON) inside the wheel, so the
+# bundled-catalog path in pd_map_import works for an installed package, not just from source.
+sim_harness = ["*.json"]

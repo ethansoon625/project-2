@@ -9,14 +9,21 @@ A mined ``process_map.json`` (a ``workflowNodes``/``workflow_nodes`` graph with 
 stats and an ``analysis`` block, but no names, descriptions, or tools) is a thinner,
 tool-free fallback source.
 
-:func:`import_pd` sniffs which it was handed (or a native ``ProcessDefinition``) and routes
-to the right converter. Steps map to steps, transitions/edges to ``next_step_ids``, and
-decision nodes to ``DecisionPoint``s. Everything stays deterministic.
+:func:`import_pd_files` is the entry point: it builds a ProcessDefinition from an uploaded
+``process_definition.json`` (+ optional mined map), resolving tools/entities from the bundled
+``global_catalog.json`` (or one uploaded alongside). :func:`import_global_catalog` handles a
+lone catalog (tools + entities, no workflow graph). Steps map to steps, transitions/edges to
+``next_step_ids``, and decision nodes to ``DecisionPoint``s. Everything stays deterministic.
 """
 
 from __future__ import annotations
 
+import copy
+import json
+import os
 import re
+from functools import lru_cache
+from importlib import resources
 from typing import Any
 
 from sim_harness.schema import (
@@ -57,44 +64,95 @@ def looks_like_snake_process_map(data: Any) -> bool:
     return isinstance(data, dict) and "workflow_nodes" in data and "workflow_steps" not in data
 
 
-def import_pd(data: Any) -> ProcessDefinition:
-    """Convert a single supported export (or native ProcessDefinition) into a ProcessDefinition."""
-    if looks_like_snake_process_definition(data):
-        return process_definition_snake_to_pd(data, {})
-    if looks_like_process_map(data):
-        return process_map_to_pd(data)
-    return ProcessDefinition.model_validate(data)
+_CATALOG_ONLY_MSG = (
+    "Only a global_catalog.json can generate a process: it must contain "
+    "'tool_definitions' and 'entity_definitions'. process_definition.json, "
+    "process_map.json, and native PD outputs are not accepted."
+)
+
+_NEEDS_DEFINITION_MSG = (
+    "Nothing to simulate. Upload a process_definition.json (a workflow graph with "
+    "'workflow_steps'); an all_map.json / process_map.json may accompany it for mined "
+    "statistics. The global_catalog is bundled with the harness — you don't need to upload it."
+)
+
+# The authoritative tool/entity/skill definitions ship inside the package, so callers only
+# need to supply the workflow graph (process_definition.json) and, optionally, a mined map.
+_BUNDLED_CATALOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "global_catalog.json")
 
 
-def import_pd_files(datas: list[Any]) -> ProcessDefinition:
-    """Combine one or more uploaded exports into a single ProcessDefinition.
+@lru_cache(maxsize=1)
+def _load_bundled_catalog_cached() -> dict:
+    # importlib.resources locates the file as package data — so it works from an installed
+    # wheel (where it lives inside the package, not beside a source file) as well as from a
+    # source checkout. Fall back to the on-disk path for any unusual loader/layout.
+    try:
+        text = (
+            resources.files("sim_harness").joinpath("global_catalog.json").read_text(encoding="utf-8")
+        )
+        return json.loads(text)
+    except (FileNotFoundError, ModuleNotFoundError, AttributeError):
+        with open(_BUNDLED_CATALOG_PATH, encoding="utf-8") as fh:
+            return json.load(fh)
 
-    A snake_case ``process_definition.json`` + ``global_catalog.json`` is the structural and
-    tool source (names, tools, decisions). When a matching mined map is supplied alongside it,
-    its statistics (durations, friction causes, analysis insights) are layered on top. Any
-    single file also works on its own, and a native ProcessDefinition still passes through.
+
+def load_bundled_catalog() -> dict:
+    """Load the ``global_catalog.json`` bundled with the package.
+
+    Read and parsed once, then memoized; returns a deep copy so a caller that mutates the
+    result can't corrupt the cached catalog (or another caller's copy).
     """
-    items = [d for d in datas if isinstance(d, dict)] or list(datas)
+    return copy.deepcopy(_load_bundled_catalog_cached())
 
-    # Real product exports: snake_case process_definition + a global_catalog (tools/entities/
-    # skills referenced by id) + an optional snake_case mined map.
-    catalog = next((d for d in items if looks_like_global_catalog(d)), None)
-    snake_defs = [d for d in items if looks_like_snake_process_definition(d)]
-    snake_maps = [d for d in items if looks_like_snake_process_map(d)]
-    if snake_defs:
-        pd = process_definition_snake_to_pd(snake_defs[0], catalog or {})
-        for m in snake_maps:
-            pd = enrich_with_map_snake(pd, m)
-        return pd
 
-    maps = [d for d in items if looks_like_process_map(d)]
-    natives = [d for d in items if d not in maps]
+def import_global_catalog(data: Any) -> ProcessDefinition:
+    """Build a ProcessDefinition from a lone ``global_catalog.json`` — and reject anything else.
 
-    if maps:
-        return process_map_to_pd(maps[0])
-    if natives:
-        return ProcessDefinition.model_validate(natives[0])
-    raise ValueError("no recognizable Process Discovery file was provided")
+    The catalog's defined tools and entities become the process (no workflow graph). This is
+    :func:`catalog_to_pd` plus a strict guard: any other export (process_definition.json,
+    process_map.json, native PD output) is rejected with a ``ValueError`` rather than silently
+    producing an empty PD. Use :func:`import_pd_files` for the full file set (definition + map).
+    """
+    if not looks_like_global_catalog(data):
+        raise ValueError(_CATALOG_ONLY_MSG)
+    return catalog_to_pd(data)
+
+
+def import_pd_files(datas: list[Any], catalog: dict | None = None) -> ProcessDefinition:
+    """Build a ProcessDefinition from an uploaded process_definition.json (+ optional map).
+
+    The ``global_catalog.json`` is bundled with the package, so callers supply only the
+    workflow graph (``process_definition.json``) and, optionally, a mined map
+    (``all_map.json`` / ``process_map.json``) whose statistics get layered onto the steps.
+    Tools and entities always come from the catalog — never invented here.
+
+    A ``global_catalog`` uploaded among ``datas`` (or passed explicitly) overrides the bundled
+    one. If no process_definition is supplied, an uploaded catalog still yields a tools+entities
+    process (no steps); with neither a definition nor an uploaded catalog, this raises.
+    """
+    dicts = [d for d in datas if isinstance(d, dict)]
+    uploaded_catalog = next((d for d in dicts if looks_like_global_catalog(d)), None)
+    definition = next((d for d in dicts if looks_like_snake_process_definition(d)), None)
+
+    if definition is None:
+        # No workflow graph uploaded. An uploaded catalog still builds a tools+entities PD;
+        # otherwise there is nothing to simulate — raise WITHOUT touching the bundled file,
+        # so a missing/malformed bundle can't shadow this clear error.
+        if uploaded_catalog is not None:
+            return catalog_to_pd(uploaded_catalog)
+        raise ValueError(_NEEDS_DEFINITION_MSG)
+
+    # A definition exists: resolve the catalog (explicit > uploaded > bundled-on-disk) only now.
+    catalog = catalog or uploaded_catalog or load_bundled_catalog()
+    pd = process_definition_snake_to_pd(definition, catalog)
+    snake_map = next((d for d in dicts if looks_like_snake_process_map(d)), None)
+    if snake_map is not None:
+        pd = enrich_with_map_snake(pd, snake_map)
+    else:
+        camel_map = next((d for d in dicts if looks_like_process_map(d)), None)
+        if camel_map is not None:
+            pd = enrich_with_map(pd, camel_map)
+    return pd
 
 
 def enrich_with_map(pd: ProcessDefinition, map_data: dict) -> ProcessDefinition:
@@ -103,7 +161,10 @@ def enrich_with_map(pd: ProcessDefinition, map_data: dict) -> ProcessDefinition:
     Steps are matched by their shared ``stepId`` (both files use the same ids); each step's
     description gains its mined duration / visit counts / top friction cause, and the
     process description gains the analysis highlights and insights. A no-op when nothing
-    matches (e.g. the two files describe different processes)."""
+    matches (e.g. the two files describe different processes).
+
+    Contract: returns the enriched ProcessDefinition. Callers must use the return value
+    (``pd = enrich_with_map(pd, m)``) rather than relying on the in-place mutation."""
     by_id = {_sid("step", n["stepId"]): n for n in map_data.get("workflowNodes", []) if n.get("stepId")}
     for step in pd.steps:
         node = by_id.get(step.id)
@@ -311,25 +372,59 @@ def process_map_to_pd(data: dict) -> ProcessDefinition:
 
 # Genuine record operations: these bind to an entity and run deterministic CRUD against the
 # store (a read that finds nothing legitimately returns empty — a real "missing data" signal).
+# Single source of truth for tool-operation inference — both the catalog importer (which
+# assigns Tool.operation) and the mock environment (which falls back here when a Tool has no
+# explicit operation) classify a tool through `infer_operation`, so they never drift.
+# Genuine record operations bind to an entity and run deterministic CRUD against the store
+# (a read that finds nothing legitimately returns empty — a real "missing data" signal).
 _LOOKUP_VERBS = ("search", "fetch", "read", "get", "list", "find", "lookup")
 _CREATE_VERBS = ("create", "open", "submit", "register", "file", "add")
-_UPDATE_VERBS = ("manage", "update", "set", "close", "modify", "approve", "reject", "edit")
-# Action verbs (authenticate, view a document, audit, retrieve credentials, …) are NOT record
-# CRUD: they return a deterministic response shaped like the tool's output_schema instead, so
-# e.g. AuthenticateUser yields {authenticated: true, session_token: …} rather than being run
-# as a calculator or an empty lookup.
+_UPDATE_VERBS = ("update", "set", "close", "modify", "approve", "reject", "edit")
+# 'manage' is inherently create-or-update; so is any tool whose name/description signals both.
+_UPSERT_VERBS = ("manage",)
+_DELETE_VERBS = ("delete", "remove", "cancel", "void")
+_NOTIFY_VERBS = ("notify", "send", "email", "alert", "message")
+# Only an explicit contiguous "create/update" phrase signals upsert from the description — a
+# loose "both words appear somewhere" scan misfires on text like "do not create, only update".
+_UPSERT_PHRASES = ("create/update", "create / update", "create or update", "create-or-update")
+# Action verbs (authenticate, view a document, audit, retrieve credentials, …) match none of
+# the above -> None: a non-CRUD action tool, answered with a response shaped like its output
+# schema (e.g. AuthenticateUser yields {authenticated: true, session_token: …}).
 
 
-def _infer_tool_operation(tool_name: str) -> str | None:
-    """Map a catalog tool's verb to a CRUD operation, or None for a non-CRUD action tool."""
+def infer_operation(tool_name: str, description: str = "") -> str | None:
+    """Classify a tool by its name (and optional description) into a record operation.
+
+    The single source of truth for operation inference. Returns one of
+    ``lookup``/``create``/``update``/``upsert``/``delete``/``notify``, or ``None`` for a
+    non-CRUD action tool.
+
+    A tool that signals BOTH create and update intent — the ambiguous ``manage`` verb, or a
+    description like "Create/update a …" — is an *upsert*: it opens the record when none exists
+    yet and updates it thereafter. Classifying such a tool as update-only would make its
+    happy-path "open the record" call fail against the (initially empty) store, surfacing a
+    spurious red error on what should be a clean run.
+    """
     n = tool_name.lower()
-    for verbs, op in (
-        (_CREATE_VERBS, "create"),
-        (_UPDATE_VERBS, "update"),
-        (_LOOKUP_VERBS, "lookup"),
+    d = (description or "").lower()
+    name_create = any(v in n for v in _CREATE_VERBS)
+    name_update = any(v in n for v in _UPDATE_VERBS)
+    if (
+        any(v in n for v in _UPSERT_VERBS)
+        or (name_create and name_update)
+        or any(p in d for p in _UPSERT_PHRASES)
     ):
-        if any(v in n for v in verbs):
-            return op
+        return "upsert"
+    if name_create:
+        return "create"
+    if name_update:
+        return "update"
+    if any(v in n for v in _LOOKUP_VERBS):
+        return "lookup"
+    if any(v in n for v in _DELETE_VERBS):
+        return "delete"
+    if any(v in n for v in _NOTIFY_VERBS):
+        return "notify"
     return None
 
 
@@ -387,7 +482,7 @@ def _tool_from_def(td: dict, entities_tokens: dict[str, list[str]]) -> Tool:
         desc += f" {td['implementation_hint']}"
     if td.get("expected_side_effects"):
         desc += " Side effects: " + "; ".join(td["expected_side_effects"]) + "."
-    operation = _infer_tool_operation(td.get("name") or "")
+    operation = infer_operation(td.get("name") or "", td.get("description") or "")
     # Only genuine CRUD tools bind to an entity store; action tools fall back to a
     # schema-shaped success response built from their output fields.
     entity = _bind_entity(td, entities_tokens) if operation else None
@@ -423,6 +518,26 @@ def _skill_from_def(sd: dict) -> Skill:
     if edges:
         desc += " Edge cases: " + " ".join(edges)
     return Skill(name=sd["name"], description=desc.strip())
+
+
+def catalog_to_pd(catalog: dict, name: str | None = None) -> ProcessDefinition:
+    """Build a ProcessDefinition from a ``global_catalog.json`` alone — tools + entities.
+
+    No ``process_definition.json`` is needed: the result carries the catalog's defined tools
+    (bound to entities where the name matches) and entities, but no steps or decisions — enough
+    to drive a tool-use loop or preview the tool environment. Use
+    :func:`process_definition_snake_to_pd` instead when you also have the workflow graph.
+    """
+    entities = [_entity_from_def(ed) for ed in (catalog.get("entity_definitions") or [])]
+    tokens = {e.name: _entity_tokens(e.name) for e in entities}
+    tools = [_tool_from_def(td, tokens) for td in (catalog.get("tool_definitions") or [])]
+    return ProcessDefinition(
+        name=name or catalog.get("name") or "Global Capability Catalog",
+        domain="",
+        tools=tools,
+        entities=entities,
+        steps=[],
+    )
 
 
 def process_definition_snake_to_pd(data: dict, catalog: dict) -> ProcessDefinition:
@@ -574,7 +689,11 @@ def process_definition_snake_to_pd(data: dict, catalog: dict) -> ProcessDefiniti
 
 
 def enrich_with_map_snake(pd: ProcessDefinition, map_data: dict) -> ProcessDefinition:
-    """Layer a snake_case mined map's stats onto a converted ProcessDefinition (no-op if absent)."""
+    """Layer a snake_case mined map's stats onto a converted ProcessDefinition (no-op if absent).
+
+    Contract: returns the enriched ProcessDefinition. Callers must use the return value
+    (``pd = enrich_with_map_snake(pd, m)``) rather than relying on the in-place mutation.
+    """
     by_id = {
         _sid("step", n["step_id"]): n for n in (map_data.get("workflow_nodes") or []) if n.get("step_id")
     }

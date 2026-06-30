@@ -7,7 +7,13 @@ without any LLM client or network.
 
 from __future__ import annotations
 
-from sim_harness.pd_map_import import import_pd_files, process_definition_snake_to_pd
+import pytest
+
+from sim_harness.pd_map_import import (
+    enrich_with_map_snake,
+    import_pd_files,
+    process_definition_snake_to_pd,
+)
 
 CATALOG = {
     "id": "cat-1",
@@ -162,7 +168,53 @@ MAP = {
 
 
 def _pd():
-    return import_pd_files([DEFINITION, MAP, CATALOG])
+    pd = process_definition_snake_to_pd(DEFINITION, CATALOG)
+    return enrich_with_map_snake(pd, MAP)
+
+
+def test_import_files_builds_from_definition_and_map():
+    """The file-import API builds the full workflow PD from a process_definition (+ map),
+    pulling tools/entities from the catalog — no uploaded global_catalog required."""
+    # The catalog is normally bundled; pass the test catalog explicitly so the assertion
+    # doesn't depend on the package's shipped global_catalog.json.
+    pd = import_pd_files([DEFINITION, MAP], catalog=CATALOG)
+    assert pd.name == "Test Process"
+    assert {s.id for s in pd.steps} == {"step_wf_start", "step_wf_lookup", "step_wf_decide", "step_wf_end"}
+    assert {t.name for t in pd.tools} == {"AuthenticateUser", "SearchMerchant", "ManageSupportTicket"}
+    # The map's mined stats are layered onto the matching step.
+    lookup = next(s for s in pd.steps if s.id == "step_wf_lookup")
+    assert "Mined:" in lookup.description
+
+
+def test_import_files_uploaded_catalog_overrides_bundled():
+    """A global_catalog uploaded alongside the definition is used in place of the bundled one."""
+    pd = import_pd_files([DEFINITION, MAP, CATALOG])
+    assert {t.name for t in pd.tools} == {"AuthenticateUser", "SearchMerchant", "ManageSupportTicket"}
+
+
+def test_import_files_catalog_only_still_builds_tools_process():
+    """An uploaded catalog with no process_definition still yields a tools+entities PD."""
+    pd = import_pd_files([CATALOG])
+    assert {t.name for t in pd.tools} and pd.steps == []
+
+
+def test_import_files_requires_a_definition_or_catalog():
+    """With neither a process_definition nor an uploaded catalog among the files, raise."""
+    with pytest.raises(ValueError):
+        import_pd_files([MAP])  # a map alone can't generate a process
+
+
+def test_import_files_failure_path_does_not_read_bundled_catalog(monkeypatch):
+    """The 'nothing to simulate' error must surface intact — the bundled catalog is NOT read
+    in the failure path, so a missing/malformed bundle can't shadow the real message."""
+    import sim_harness.pd_map_import as mod
+
+    def _boom():
+        raise AssertionError("load_bundled_catalog must not run when there's no definition")
+
+    monkeypatch.setattr(mod, "load_bundled_catalog", _boom)
+    with pytest.raises(ValueError, match="Nothing to simulate"):
+        mod.import_pd_files([MAP])
 
 
 def test_builds_valid_pd_from_three_files():
@@ -186,7 +238,10 @@ def test_tools_pulled_from_catalog_with_crud_binding():
     assert next(p for p in search.parameters if p.name == "merchant_id").required is True
     assert next(p for p in search.parameters if p.name == "fiscal_code").required is False
 
-    assert by_name["ManageSupportTicket"].operation == "update"
+    # "ManageSupportTicket" is a create-or-update tool (verb "manage", described
+    # "Create/update a support ticket") -> upsert: it opens the ticket if none exists yet,
+    # and updates it thereafter, so a happy-path "open a ticket" call doesn't error.
+    assert by_name["ManageSupportTicket"].operation == "upsert"
     assert by_name["ManageSupportTicket"].entity == "SupportTicket"
     # Action tools (authenticate) are not record CRUD: no operation/entity, and they carry
     # output fields so the mock env returns a schema-shaped success instead of a calculator.
@@ -244,15 +299,69 @@ def test_restrict_offers_only_file_defined_tools():
 
     restricted = MockToolRegistry(pd, EntityStore(pd), restrict_to_defined_tools=True)
     offered = {t["name"] for t in restricted.anthropic_tools()}
-    assert offered == defined  # no get_decision_options / sql_query / create_workflow_ticket / …
-    for builtin in ("get_decision_options", "sql_query", "create_workflow_ticket"):
+    assert offered == defined  # no get_decision_options / evaluate_condition / check_permission
+    for builtin in ("get_decision_options", "evaluate_condition", "check_permission"):
         assert builtin not in offered
 
-    # Default (unrestricted) still injects the built-in control + platform tools.
+    # Default (unrestricted) still injects the built-in control tools.
     unrestricted = MockToolRegistry(pd, EntityStore(pd))
     offered_all = {t["name"] for t in unrestricted.anthropic_tools()}
     assert defined < offered_all
-    assert {"get_decision_options", "sql_query", "create_workflow_ticket"} <= offered_all
+    assert {"get_decision_options", "evaluate_condition", "check_permission"} <= offered_all
+
+
+def test_upsert_tool_opens_then_updates_without_error():
+    """A create-or-update ("manage") tool must OPEN a record against the empty store rather
+    than erroring "no record matched to update" — the happy-path ticket-open bug. A later
+    call with the same key then updates that record in place."""
+    from sim_harness.mock_env import EntityStore, MockToolRegistry
+
+    pd = _pd()
+    reg = MockToolRegistry(pd, EntityStore(pd), restrict_to_defined_tools=True)
+
+    # First call: no SupportTicket exists yet -> upsert opens one (minting the key), no error.
+    opened = reg.dispatch("ManageSupportTicket", {"status": "open"})
+    assert opened.is_error is False
+    assert opened.content["status"] == "created"
+    new_id = opened.content["record"]["ticket_id"]
+    assert new_id  # a key was minted
+
+    # Second call keyed to that ticket: updates it in place, still no error.
+    updated = reg.dispatch("ManageSupportTicket", {"ticket_id": new_id, "status": "resolved"})
+    assert updated.is_error is False
+    assert updated.content["status"] == "updated" and updated.content["matched"] == 1
+
+
+def test_upsert_description_heuristic_needs_contiguous_phrase():
+    """The description-based upsert signal requires an explicit "create/update" phrase, so a
+    description that merely mentions both words far apart is NOT misread as upsert."""
+    from sim_harness.pd_map_import import infer_operation
+
+    # Name has no create/update/manage verb, so only the description can decide.
+    assert infer_operation("HandleSupportTicket", "Create/update a support ticket.") == "upsert"
+    assert infer_operation("HandleSupportTicket", "Create or update a ticket.") == "upsert"
+    # The misfire case: both words present, but no contiguous create/update phrase.
+    assert infer_operation(
+        "HandleSupportTicket", "Do not create new tickets, only update existing ones."
+    ) != "upsert"
+
+
+def test_upsert_with_nonexistent_key_errors_and_does_not_create():
+    """Targeting a record by a key that doesn't exist is a real agent error — upsert must
+    report it, not silently insert a new record under the bogus key."""
+    from sim_harness.mock_env import EntityStore, MockToolRegistry
+
+    pd = _pd()
+    store = EntityStore(pd)
+    reg = MockToolRegistry(pd, store, restrict_to_defined_tools=True)
+
+    before = len(store.query("SupportTicket", {}))
+    out = reg.dispatch("ManageSupportTicket", {"ticket_id": "TICKET-DOES-NOT-EXIST", "status": "x"})
+    assert out.is_error is True
+    assert "TICKET-DOES-NOT-EXIST" in str(out.content)
+    # No record was inserted under the bogus key.
+    assert len(store.query("SupportTicket", {})) == before
+    assert store.query("SupportTicket", {"ticket_id": "TICKET-DOES-NOT-EXIST"}) == []
 
 
 def test_restricted_agent_context_omits_builtins():
@@ -260,10 +369,10 @@ def test_restricted_agent_context_omits_builtins():
 
     pd = _pd()
     restricted = build_agent_context(pd, include_builtin_tools=False)
-    assert "PLATFORM TOOLS" not in restricted
+    assert "CONTROL TOOLS" not in restricted
     assert "get_decision_options" not in restricted
     full = build_agent_context(pd, include_builtin_tools=True)
-    assert "PLATFORM TOOLS" in full
+    assert "CONTROL TOOLS" in full
 
 
 def test_action_tool_returns_schema_shaped_success():
@@ -291,3 +400,20 @@ def test_works_without_catalog():
     assert pd.tools == []
     assert pd.entities == []
     assert pd.warnings() == []
+
+
+def test_catalog_to_pd_builds_tools_and_entities_without_a_definition():
+    """A global_catalog alone yields a PD with all its tools + entities and no steps —
+    enough to drive a tool-use loop or the app's bundled-catalog path."""
+    from sim_harness.mock_env import EntityStore, MockToolRegistry
+    from sim_harness.pd_map_import import catalog_to_pd
+
+    pd = catalog_to_pd(CATALOG)
+    assert pd.name == "Global Catalog"
+    assert {t.name for t in pd.tools} == {"SearchMerchant", "ManageSupportTicket", "AuthenticateUser"}
+    assert {e.name for e in pd.entities} == {"MerchantAccount", "SupportTicket", "OrderForm"}
+    assert pd.steps == []  # no workflow graph comes from a catalog alone
+
+    # The PD drives a working registry: catalog tools + the built-in control tools.
+    offered = {t["name"] for t in MockToolRegistry(pd, EntityStore(pd)).anthropic_tools()}
+    assert {"SearchMerchant", "get_decision_options", "check_permission"} <= offered

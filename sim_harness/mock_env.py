@@ -19,13 +19,9 @@ import copy
 from dataclasses import dataclass
 from typing import Any
 
+from sim_harness.pd_map_import import infer_operation
 from sim_harness.schema import InjectedFailure, ProcessDefinition, Scenario, Tool
 
-_LOOKUP_WORDS = ("lookup", "get", "fetch", "find", "search", "read", "retrieve", "check", "verify")
-_CREATE_WORDS = ("create", "insert", "add", "open", "register", "submit", "file")
-_UPDATE_WORDS = ("update", "modify", "set", "approve", "reject", "close", "mark", "change")
-_DELETE_WORDS = ("delete", "remove", "cancel", "void")
-_NOTIFY_WORDS = ("notify", "send", "email", "alert", "message")
 
 
 def _records_match(record: dict[str, Any], where: dict[str, Any]) -> bool:
@@ -104,20 +100,13 @@ class ToolDescriptor:
 
 
 def _infer_operation(tool: Tool) -> str | None:
-    """Best-effort operation from the tool name when the PD didn't set one."""
-    if tool.operation:
-        return tool.operation
-    name = tool.name.lower()
-    for words, op in (
-        (_CREATE_WORDS, "create"),
-        (_UPDATE_WORDS, "update"),
-        (_DELETE_WORDS, "delete"),
-        (_NOTIFY_WORDS, "notify"),
-        (_LOOKUP_WORDS, "lookup"),
-    ):
-        if any(w in name for w in words):
-            return op
-    return None
+    """The tool's explicit operation, else the shared name/description-based inference.
+
+    Delegates to :func:`sim_harness.pd_map_import.infer_operation` — the single source of
+    truth — so a tool the catalog importer classified one way can't be classified another way
+    here.
+    """
+    return tool.operation or infer_operation(tool.name, tool.description)
 
 
 class MockToolRegistry:
@@ -139,10 +128,9 @@ class MockToolRegistry:
         scenario: Scenario | None = None,
         restrict_to_defined_tools: bool = False,
     ):
-        # Lazy import breaks the mock_env <-> control_tools/platform_tools cycle (those
-        # modules import ToolOutcome / _infer_operation / _compare from here).
+        # Lazy import breaks the mock_env <-> control_tools cycle (that module imports
+        # ToolOutcome / _infer_operation / _compare from here).
         from sim_harness.control_tools import ControlToolset
-        from sim_harness.platform_tools import PlatformToolset
 
         self._pd = pd
         self._store = store
@@ -151,15 +139,13 @@ class MockToolRegistry:
         if scenario:
             self._failures = {f.tool: f for f in scenario.injected_failures}
         # When restricted, the agent is offered ONLY the process's own (file-defined) tools;
-        # the built-in control/platform tools are neither advertised nor reserved.
+        # the built-in control tools are neither advertised nor reserved.
         self._restrict = restrict_to_defined_tools
         self._control = ControlToolset(pd, store)
         self._control_names = self._control.tool_names()
-        self._platform = PlatformToolset(pd, store)
-        self._platform_names = self._platform.tool_names()
         # Reserved built-in names take precedence over (and shadow) same-named PD tools —
         # except in restricted mode, where no built-ins are offered so nothing is reserved.
-        self._reserved = set() if self._restrict else (self._control_names | self._platform_names)
+        self._reserved = set() if self._restrict else set(self._control_names)
 
     # ----- Anthropic schemas ----------------------------------------------
 
@@ -169,8 +155,8 @@ class MockToolRegistry:
         pd_tools = [self._tool_schema(t) for t in self._pd.tools if t.name not in self._reserved]
         if self._restrict:
             return pd_tools
-        # Built-in tools first; then the process's own tools.
-        return self._control.schemas() + self._platform.schemas() + pd_tools
+        # Built-in control tools first; then the process's own tools.
+        return self._control.schemas() + pd_tools
 
     def _tool_schema(self, tool: Tool) -> dict[str, Any]:
         properties: dict[str, Any] = {}
@@ -196,15 +182,13 @@ class MockToolRegistry:
     def catalog(self) -> list[ToolDescriptor]:
         """Describe every tool the agent sees, grouped for the environment preview.
 
-        Order: process-control tools, always-on platform tools, then the process's own
-        tools (with their read/write behavior and any injected fault for this scenario).
+        Order: process-control tools, then the process's own tools (with their read/write
+        behavior and any injected fault for this scenario).
         """
         out: list[ToolDescriptor] = []
         if not self._restrict:
             for name, behavior in self._control.describe():
                 out.append(ToolDescriptor(name=name, category="Process control", behavior=behavior))
-            for name, category, behavior in self._platform.describe():
-                out.append(ToolDescriptor(name=name, category=category, behavior=behavior))
         for t in self._pd.tools:
             if t.name in self._reserved:
                 continue  # shadowed by a built-in of the same name
@@ -226,6 +210,7 @@ class MockToolRegistry:
                 "lookup": f"reads matching {tool.entity} records from the store",
                 "create": f"inserts a new {tool.entity} record into the store",
                 "update": f"updates matching {tool.entity} records in the store",
+                "upsert": f"opens a new {tool.entity} record, or updates the matching one if it exists",
                 "delete": f"deletes matching {tool.entity} records from the store",
             }.get(op or "")
             if verb:
@@ -241,12 +226,10 @@ class MockToolRegistry:
     # ----- dispatch --------------------------------------------------------
 
     def dispatch(self, name: str, tool_input: dict[str, Any]) -> ToolOutcome:
-        # Built-in control + platform tools are always reliable (no injected faults) and
-        # take precedence over any same-named PD tool.
+        # Built-in control tools are always reliable (no injected faults) and take
+        # precedence over any same-named PD tool.
         if name in self._control_names:
             return self._control.dispatch(name, tool_input)
-        if name in self._platform_names:
-            return self._platform.dispatch(name, tool_input)
 
         tool = self._tools.get(name)
         if tool is None:
@@ -296,6 +279,33 @@ class MockToolRegistry:
                     {"error": f"no {entity} record matched {where} to update"}, is_error=True
                 )
             return ToolOutcome({"status": "updated", "entity": entity, "matched": n, "changes": changes})
+
+        if op == "upsert":
+            # A create-or-update tool ("manage…"), with two distinct caller intents:
+            #   * the caller targets a record by THIS entity's key -> update it in place. If
+            #     nothing matches, that's a real error (the agent aimed at a record that
+            #     doesn't exist) — NOT a silent create that would mask the mistake.
+            #   * the caller supplies no key for this entity -> open a new record, minting the
+            #     key. This is what lets the happy path open a record the store doesn't hold.
+            # (A foreign id like merchant_id on a SupportTicket is not this entity's key, so it
+            # doesn't count as targeting an existing record.)
+            if key_field and args.get(key_field) not in (None, ""):
+                where = {key_field: args[key_field]}
+                changes = {k: v for k, v in args.items() if k != key_field}
+                n = self._store.update(entity, where, changes)
+                if n == 0:
+                    return ToolOutcome(
+                        {"error": f"no {entity} record matched {where}; not creating one"},
+                        is_error=True,
+                    )
+                return ToolOutcome(
+                    {"status": "updated", "entity": entity, "matched": n, "changes": changes}
+                )
+            record = dict(args)
+            if key_field:
+                record[key_field] = self._generate_key(entity, key_field)
+            self._store.insert(entity, record)
+            return ToolOutcome({"status": "created", "entity": entity, "record": record})
 
         if op == "delete":
             where = self._key_filter(args, key_field)

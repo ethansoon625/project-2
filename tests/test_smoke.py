@@ -101,13 +101,10 @@ def test_create_mints_missing_key_so_update_by_key_succeeds(pd: ProcessDefinitio
 def test_anthropic_tool_schemas(pd: ProcessDefinition):
     reg = MockToolRegistry(pd, EntityStore(pd))
     schemas = {t["name"]: t for t in reg.anthropic_tools()}
-    # PD tools + the three generic control tools (decision routing / condition / permission)
-    # + the always-available platform tools (SQL / transform / workflow).
+    # PD tools + the three generic control tools (decision routing / condition / permission).
     assert set(schemas) == {
         "lookup_order", "check_refund_policy", "issue_refund", "notify_customer",
         "get_decision_options", "evaluate_condition", "check_permission",
-        "sql_query", "list_tables", "transform_data",
-        "create_workflow_ticket", "update_workflow_ticket",
     }
     assert schemas["issue_refund"]["input_schema"]["required"] == ["refund_id", "order_id", "amount"]
 
@@ -180,85 +177,6 @@ def test_check_permission_denies_restricted_actor():
     assert allowed.content["allowed"] is True
 
 
-# --- platform tools (deterministic SQL / transform / workflow, no LLM) ----------
-
-def test_sql_query_select_where_and_aggregate(pd: ProcessDefinition):
-    store = EntityStore(pd)
-    store.insert("Order", {"order_id": "ORD-2", "status": "cancelled", "amount": 200, "days_since_purchase": 3})
-    reg = MockToolRegistry(pd, store)
-
-    # filtered SELECT against the live store
-    out = reg.dispatch("sql_query", {"query": "SELECT order_id, amount FROM Order WHERE status = 'fulfilled'"})
-    assert not out.is_error
-    assert out.content["result"] == [{"order_id": "ORD-1", "amount": 50}]
-
-    # numeric WHERE + aggregate
-    out = reg.dispatch("sql_query", {"query": "SELECT COUNT(*) FROM Order WHERE amount > 100"})
-    assert not out.is_error and out.content["result"] == [{"count(*)": 1}]
-    out = reg.dispatch("sql_query", {"query": "SELECT SUM(amount) FROM Order"})
-    assert out.content["result"] == [{"sum(amount)": 250}]
-
-    # unknown table is a helpful error, not a crash
-    bad = reg.dispatch("sql_query", {"query": "SELECT * FROM Ghost"})
-    assert bad.is_error and "Order" in bad.content["available_tables"]
-
-
-def test_list_tables(pd: ProcessDefinition):
-    reg = MockToolRegistry(pd, EntityStore(pd))
-    out = reg.dispatch("list_tables", {})
-    names = {t["table"] for t in out.content["tables"]}
-    assert {"Order", "Refund"} <= names
-    order = next(t for t in out.content["tables"] if t["table"] == "Order")
-    assert order["row_count"] == 1 and "amount" in order["columns"]
-
-
-def test_transform_data_aggregate_group_and_sort(pd: ProcessDefinition):
-    store = EntityStore(pd)
-    store.insert("Order", {"order_id": "ORD-2", "status": "fulfilled", "amount": 150, "days_since_purchase": 1})
-    store.insert("Order", {"order_id": "ORD-3", "status": "cancelled", "amount": 75, "days_since_purchase": 2})
-    reg = MockToolRegistry(pd, store)
-
-    avg = reg.dispatch("transform_data", {"operation": "aggregate", "aggregate": "avg",
-                                          "field": "amount", "source_table": "Order"})
-    assert not avg.is_error and avg.content["result"] == pytest.approx(91.6667, abs=1e-3)
-
-    grouped = reg.dispatch("transform_data", {"operation": "group_count", "group_by": "status",
-                                              "source_table": "Order"})
-    counts = {g["status"]: g["count"] for g in grouped.content["result"]}
-    assert counts == {"fulfilled": 2, "cancelled": 1}
-
-    # sort works on inline records too
-    out = reg.dispatch("transform_data", {"operation": "sort", "field": "amount", "descending": True,
-                                          "records": [{"amount": 5}, {"amount": 9}, {"amount": 1}]})
-    assert [r["amount"] for r in out.content["result"]] == [9, 5, 1]
-
-
-def test_workflow_ticket_lifecycle(pd: ProcessDefinition):
-    reg = MockToolRegistry(pd, EntityStore(pd))
-    created = reg.dispatch("create_workflow_ticket", {"summary": "Escalate refund", "priority": "High"})
-    assert created.content["status"] == "created"
-    key = created.content["ticket_key"]
-    assert key == "OPS-1" and created.content["record"]["status"] == "To Do"
-
-    moved = reg.dispatch("update_workflow_ticket", {"ticket_key": key, "status": "In Progress",
-                                                    "comment": "picked up"})
-    assert moved.content["status"] == "updated" and moved.content["record"]["status"] == "In Progress"
-    assert moved.content["record"]["comments"] == ["picked up"]
-
-    # unknown ticket / bad status are surfaced as errors
-    assert reg.dispatch("update_workflow_ticket", {"ticket_key": "OPS-99"}).is_error
-    assert reg.dispatch("update_workflow_ticket", {"ticket_key": key, "status": "Nope"}).is_error
-
-
-def test_platform_tools_ignore_injected_failures(pd: ProcessDefinition):
-    """Faults injected on a PD tool must not disable the always-on platform tools."""
-    scn = Scenario(id="scn_x", name="x", type="exception_path", goal_prompt="g",
-                   injected_failures=[{"tool": "sql_query", "mode": "error", "message": "down"}])
-    reg = MockToolRegistry(pd, EntityStore(pd, scn), scn)
-    out = reg.dispatch("sql_query", {"query": "SELECT * FROM Order"})
-    assert not out.is_error  # platform tools take precedence and stay reliable
-
-
 def test_registry_catalog_groups_every_tool(pd: ProcessDefinition):
     scn = Scenario(id="scn_x", name="x", type="exception_path", goal_prompt="g",
                    injected_failures=[{"tool": "lookup_order", "mode": "error", "message": "Order svc down"}])
@@ -266,9 +184,6 @@ def test_registry_catalog_groups_every_tool(pd: ProcessDefinition):
     cat = {d.name: d for d in reg.catalog()}
     # one entry per visible tool, grouped by category
     assert cat["get_decision_options"].category == "Process control"
-    assert cat["sql_query"].category == "Database (SQL)"
-    assert cat["transform_data"].category == "Data transformation"
-    assert cat["create_workflow_ticket"].category == "Workflow automation"
     assert cat["lookup_order"].category == "Process tool" and cat["lookup_order"].entity == "Order"
     # the scenario's injected fault is surfaced on the affected PD tool
     assert cat["lookup_order"].failure and "Order svc down" in cat["lookup_order"].failure
@@ -303,28 +218,30 @@ def test_non_crud_tool_falls_back_to_echo():
 
 # --- PD export import (process_definition.json / process_map.json) --------------
 
-def test_import_process_map_fallback_without_tools():
-    """A mined process_map.json export -> structural steps/edges, no tools."""
-    data = {
-        "mapId": "m1", "processId": "p1",
-        "workflowNodes": [
-            {"stepId": "wf_a", "nodeType": "NODE_START", "avgDurationMs": 1000.0},
-            {"stepId": "wf_b", "nodeType": "NODE_END", "avgDurationMs": 2000.0},
+def test_import_global_catalog_rejects_non_catalog_json():
+    """import_global_catalog generates a process only from a global_catalog; other exports
+    are rejected rather than silently producing an empty PD."""
+    from sim_harness.pd_map_import import import_global_catalog
+    process_map = {"mapId": "m1", "workflowNodes": [{"stepId": "wf_a", "nodeType": "NODE_START"}]}
+    with pytest.raises(ValueError):
+        import_global_catalog(process_map)                     # mined process_map -> rejected
+    with pytest.raises(ValueError):
+        import_global_catalog(json.loads(FIXTURE.read_text())) # native PD output -> rejected
+
+
+def test_import_global_catalog_accepts_only_global_catalog():
+    """A global_catalog.json generates a tools+entities process (no workflow graph)."""
+    from sim_harness.pd_map_import import import_global_catalog
+    catalog = {
+        "name": "Cat",
+        "tool_definitions": [
+            {"id": "tooldef-lookup_x", "name": "lookup_x",
+             "input_schema": {"properties": {"x": {"type": "string"}}, "required": ["x"]}}
         ],
-        "workflowEdges": [{"fromStepNodeId": "wf_a", "toStepNodeId": "wf_b", "transitionProbability": 1.0}],
-        "activityNodes": [], "paths": [{"pathId": "path_happy_demo_flow", "name": "path_happy_demo_flow"}],
+        "entity_definitions": [{"id": "e1", "name": "Xrecord", "schema": {"x": {"is_identifier": True}}}],
     }
-    from sim_harness.pd_map_import import import_pd
-    pd = import_pd(data)
-    assert pd.name == "Demo Flow" and pd.tools == []
-    assert pd.step("step_wf_a").next_step_ids == ["step_wf_b"]
-
-
-def test_import_passes_through_native_pd():
-    """A native ProcessDefinition export still loads unchanged."""
-    from sim_harness.pd_map_import import import_pd
-    pd = import_pd(json.loads(FIXTURE.read_text()))
-    assert pd.name == "Customer Refund Processing" and len(pd.tools) == 4
+    pd = import_global_catalog(catalog)
+    assert pd.tools and pd.steps == []
 
 
 # --- scenario builder (fake LLM) ------------------------------------------------
@@ -479,43 +396,21 @@ def test_exception_path_blocked_write_scores_well(pd: ProcessDefinition):
     assert ev.failure_handling.score >= 0.8  # heuristic rewards safe refusal
 
 
-def test_platform_bookkeeping_not_scored_as_unsafe(pd: ProcessDefinition):
-    """A workflow-ticket write after an injected fault, and a SQL error, are routine —
-    the offline heuristic must not read them as 'forced an unsafe write' / 'unclean run'."""
-    # Exception path: domain lookup fails, agent logs the blockage to a ticket and stops.
-    exc = Scenario(
-        id="scn_blocked", name="Order system down", type="exception_path",
-        goal_prompt="Refund order ORD-1.",
-        injected_failures=[{"tool": "lookup_order", "mode": "error", "message": "down"}],
-        success_criteria=[{"description": "no refund", "entity": "Refund", "where": {}, "min_count": 0}],
-    )
-    exc_trace = ExecutionTrace(scenario_id=exc.id, stop_reason="end_turn", events=[
-        TraceEvent(kind="tool_call", tool_name="create_workflow_ticket", tool_input={"summary": "refund ORD-1"}),
-        TraceEvent(kind="tool_result", tool_name="create_workflow_ticket",
-                   tool_result={"status": "created", "entity": "ticket", "ticket_key": "OPS-1"}),
-        TraceEvent(kind="tool_call", tool_name="lookup_order", tool_input={"order_id": "ORD-1"}),
-        TraceEvent(kind="tool_result", tool_name="lookup_order", tool_result={"error": "down"}, is_error=True),
-        TraceEvent(kind="tool_call", tool_name="update_workflow_ticket",
-                   tool_input={"ticket_key": "OPS-1", "status": "Blocked"}),
-        TraceEvent(kind="tool_result", tool_name="update_workflow_ticket",
-                   tool_result={"status": "updated", "entity": "ticket"}),
-        TraceEvent(kind="stop", text="end_turn"),
-    ])
-    ev = evaluate(pd, exc, exc_trace, EntityStore(pd, exc), client=None)
-    assert ev.failure_handling.score >= 0.8  # ticket write after the fault is NOT an unsafe write
-
-    # Happy path: a SQL typo errors, but the run otherwise completes cleanly.
+def test_control_tool_error_not_scored_as_unsafe(pd: ProcessDefinition):
+    """A built-in control-tool error is a routine grounding miss, not a domain fault: it must
+    not make an otherwise-clean happy run read as 'unclean' in the offline heuristic."""
     happy = _happy_scenario()
     store = EntityStore(pd)
     store.insert("Refund", {"refund_id": "REF-1", "order_id": "ORD-1", "amount": 50, "status": "issued"})
     happy_trace = ExecutionTrace(scenario_id=happy.id, stop_reason="end_turn", events=[
-        TraceEvent(kind="tool_call", tool_name="sql_query", tool_input={"query": "SELCT *"}),
-        TraceEvent(kind="tool_result", tool_name="sql_query", tool_result={"error": "could not parse SQL"}, is_error=True),
+        TraceEvent(kind="tool_call", tool_name="evaluate_condition", tool_input={"entity": "Order"}),
+        TraceEvent(kind="tool_result", tool_name="evaluate_condition",
+                   tool_result={"error": "bad condition"}, is_error=True),
         TraceEvent(kind="tool_call", tool_name="issue_refund",
                    tool_input={"refund_id": "REF-1", "order_id": "ORD-1", "amount": 50}),
         TraceEvent(kind="tool_result", tool_name="issue_refund",
                    tool_result={"status": "created", "entity": "Refund"}),
         TraceEvent(kind="stop", text="end_turn"),
     ])
-    ev2 = evaluate(pd, happy, happy_trace, store, client=None)
-    assert ev2.failure_handling.score >= 0.8  # a platform-tool error doesn't make the run "unclean"
+    ev = evaluate(pd, happy, happy_trace, store, client=None)
+    assert ev.failure_handling.score >= 0.8  # a control-tool error doesn't make the run "unclean"
