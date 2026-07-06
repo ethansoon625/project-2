@@ -109,6 +109,94 @@ def _infer_operation(tool: Tool) -> str | None:
     return tool.operation or infer_operation(tool.name, tool.description)
 
 
+# --- declared-output conformance ------------------------------------------------
+# Whether a tool's actual output matched the shape it declares in ``returns_fields``. Used
+# to badge each result in the UI as "expected" (conforms to the declared output schema)
+# vs a deviation, so a reviewer can see at a glance which outputs the process actually
+# specified. Presence-based: a declared field counts as present if it appears anywhere in
+# the (possibly wrapped/nested) output payload — CRUD tools nest the record under
+# ``record``/``changes`` and lookups under ``result``, so a top-level-only check would
+# spuriously read every store-backed result as a deviation.
+OUTPUT_MATCH = "match"        # every declared field is present in the output
+OUTPUT_PARTIAL = "partial"    # some but not all declared fields are present
+OUTPUT_DEVIATES = "deviates"  # no declared field present, or an error where output was declared
+OUTPUT_UNDECLARED = "undeclared"  # the tool declares no output schema — nothing to check
+
+
+@dataclass
+class OutputConformance:
+    """Verdict on whether a tool result matched the tool's declared output schema."""
+
+    status: str
+    declared: list[str]  # declared output field names (from Tool.returns_fields)
+    matched: list[str]   # declared fields that appeared in the output
+    missing: list[str]   # declared fields absent from the output
+
+
+# --- output backing (how the mock produced the result) --------------------------
+# Whether a tool's result came from real store-backed CRUD (grounded in the entity store,
+# reproducible) or a canned/templated response (the mock doesn't truly model the tool, it
+# just shapes a plausible reply from declared fields / echoes inputs). This mirrors the
+# runtime branch in ``MockToolRegistry.dispatch``: entity-bound tools with a CRUD operation
+# go to ``_dispatch_crud``; everything else (incl. entity-bound compute/notify) is templated.
+BACKING_CRUD = "crud"            # real CRUD against the entity store — grounded, reproducible
+BACKING_TEMPLATED = "templated"  # canned response shaped by declared fields / echo
+BACKING_CONTROL = "control"      # a built-in control tool (not a PD tool)
+
+_CRUD_OPS = frozenset({"lookup", "create", "update", "upsert", "delete"})
+
+
+def classify_output_backing(tool: Tool | None) -> str:
+    """How the mock produced (or would produce) this tool's output.
+
+    A static property of the tool: entity-bound + a real CRUD operation ⇒ store-backed;
+    anything else (unbound, or entity-bound compute/notify) ⇒ templated. ``None`` means the
+    call was a built-in control tool, not a PD tool.
+    """
+    if tool is None:
+        return BACKING_CONTROL
+    if tool.entity and _infer_operation(tool) in _CRUD_OPS:
+        return BACKING_CRUD
+    return BACKING_TEMPLATED
+
+
+def _output_field_names(obj: Any) -> set[str]:
+    """Every dict key appearing anywhere in a (small) JSON output payload."""
+    names: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            names.add(k)
+            names |= _output_field_names(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            names |= _output_field_names(item)
+    return names
+
+
+def match_declared_output(
+    tool: Tool | None, payload: Any, is_error: bool = False
+) -> OutputConformance:
+    """Compare an actual tool result against the tool's declared ``returns_fields``.
+
+    A tool with no ``returns_fields`` has no declared output schema, so its result can't be
+    judged (``OUTPUT_UNDECLARED``). Otherwise the verdict is presence-based over the declared
+    field names; an error result can never fulfill a success-shaped declared output.
+    """
+    declared = list(tool.returns_fields) if (tool and tool.returns_fields) else []
+    if not declared:
+        return OutputConformance(OUTPUT_UNDECLARED, [], [], [])
+    present = _output_field_names(payload)
+    matched = [f for f in declared if f in present]
+    missing = [f for f in declared if f not in present]
+    if is_error:
+        return OutputConformance(OUTPUT_DEVIATES, declared, matched, missing)
+    if not missing:
+        return OutputConformance(OUTPUT_MATCH, declared, matched, missing)
+    if matched:
+        return OutputConformance(OUTPUT_PARTIAL, declared, matched, missing)
+    return OutputConformance(OUTPUT_DEVIATES, declared, matched, missing)
+
+
 class MockToolRegistry:
     """Builds Anthropic tool schemas and dispatches calls against an EntityStore."""
 

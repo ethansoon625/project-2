@@ -14,13 +14,25 @@ import pytest
 
 from sim_harness.agent_runner import run_scenario
 from sim_harness.evaluator import evaluate
-from sim_harness.mock_env import EntityStore, MockToolRegistry
+from sim_harness.mock_env import (
+    BACKING_CONTROL,
+    BACKING_CRUD,
+    BACKING_TEMPLATED,
+    OUTPUT_DEVIATES,
+    OUTPUT_MATCH,
+    OUTPUT_PARTIAL,
+    OUTPUT_UNDECLARED,
+    EntityStore,
+    MockToolRegistry,
+    classify_output_backing,
+    match_declared_output,
+)
 from sim_harness.readiness import build_readiness
 from sim_harness.scenario_builder import build_scenarios
 from pydantic import ValidationError
 
 from sim_harness.schema import (
-    ExecutionTrace, ProcessDefinition, Scenario, TraceEvent,
+    ExecutionTrace, ProcessDefinition, Scenario, Tool, TraceEvent,
 )
 from sim_harness.llm import _format_errors
 from tests.fakes import FakeClient, tool_response, text_response
@@ -414,3 +426,70 @@ def test_control_tool_error_not_scored_as_unsafe(pd: ProcessDefinition):
     ])
     ev = evaluate(pd, happy, happy_trace, store, client=None)
     assert ev.failure_handling.score >= 0.8  # a control-tool error doesn't make the run "unclean"
+
+
+def test_trace_event_origin_denotes_decision_vs_result():
+    """Each event is tagged by origin so a trace reads as decision-then-result: the agent's
+    reasoning and tool calls are 'agent' decisions, tool results are 'environment', and
+    stop/error are 'system'. The tag survives a model_dump -> model_validate round-trip."""
+    kinds_to_origin = {
+        "assistant_text": "agent",
+        "tool_call": "agent",
+        "tool_result": "environment",
+        "stop": "system",
+        "error": "system",
+    }
+    for kind, origin in kinds_to_origin.items():
+        ev = TraceEvent(kind=kind)
+        assert ev.origin == origin
+        # origin is serialized and does not break re-validation (traces can be exported/reloaded)
+        assert TraceEvent.model_validate(ev.model_dump()).origin == origin
+
+
+# --- declared-output conformance (drives the per-result UI badge) ---------------
+
+def test_match_declared_output_flags_expected_partial_and_off_schema():
+    """Each tool result is judged against the tool's declared `returns_fields` so the UI can
+    badge it. Fields may be nested (CRUD wraps the record), an error can't be 'expected', and a
+    tool with no declared output schema is simply unjudgeable."""
+    auth = Tool(name="Authenticate", description="",
+                returns_fields={"authenticated": "boolean", "session_token": "string"})
+    # Templated output carries every declared field -> Expected.
+    full = match_declared_output(auth, {"authenticated": True, "session_token": "T-1", "status": "ok"})
+    assert full.status == OUTPUT_MATCH and full.missing == []
+    # Only one declared field present -> Partial.
+    partial = match_declared_output(auth, {"authenticated": True, "status": "ok"})
+    assert partial.status == OUTPUT_PARTIAL and partial.missing == ["session_token"]
+    # None present -> Off-schema.
+    assert match_declared_output(auth, {"status": "ok"}).status == OUTPUT_DEVIATES
+    # A declared field nested inside a wrapped CRUD payload still counts as present.
+    rec = Tool(name="CreateThing", description="", entity="Thing", operation="create",
+               returns_fields={"thing_id": "string"})
+    wrapped = match_declared_output(rec, {"status": "created", "record": {"thing_id": "T-1"}})
+    assert wrapped.status == OUTPUT_MATCH
+    # An error result can never fulfill a success-shaped declared output.
+    assert match_declared_output(auth, {"error": "boom"}, is_error=True).status == OUTPUT_DEVIATES
+    # No declared output schema -> nothing to check.
+    bare = Tool(name="DoThing", description="")
+    assert match_declared_output(bare, {"status": "ok"}).status == OUTPUT_UNDECLARED
+    assert match_declared_output(None, {"status": "ok"}).status == OUTPUT_UNDECLARED
+
+
+def test_classify_output_backing_crud_vs_templated():
+    """The UI 'backing' badge distinguishes store-backed CRUD (grounded, reproducible) from a
+    canned/templated response. Entity-bound CRUD ops are store-backed; unbound tools and
+    entity-bound compute/notify are templated; a non-PD tool (None) is a built-in control tool.
+    This mirrors the branch in MockToolRegistry.dispatch."""
+    crud = Tool(name="UpdateRefund", description="", entity="Refund", operation="update")
+    assert classify_output_backing(crud) == BACKING_CRUD
+    # Entity-bound but compute/notify falls through to the templated response, not real CRUD.
+    notify = Tool(name="NotifyCustomer", description="", entity="Refund", operation="notify")
+    assert classify_output_backing(notify) == BACKING_TEMPLATED
+    # No entity -> always templated, regardless of an operation hint.
+    unbound = Tool(name="Authenticate", description="", operation="lookup")
+    assert classify_output_backing(unbound) == BACKING_TEMPLATED
+    # Operation inferred from the name when unset: "Get…" reads as a lookup on its entity.
+    inferred = Tool(name="GetOrder", description="Fetch an order", entity="Order")
+    assert classify_output_backing(inferred) == BACKING_CRUD
+    # A call to something outside the PD (e.g. a built-in control tool) has no Tool.
+    assert classify_output_backing(None) == BACKING_CONTROL

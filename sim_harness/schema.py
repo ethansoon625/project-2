@@ -21,7 +21,14 @@ from __future__ import annotations
 
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    computed_field,
+    model_validator,
+)
 
 # --- ID types -------------------------------------------------------------------
 
@@ -290,8 +297,28 @@ class Scenario(_Base):
 # --- execution + evaluation -----------------------------------------------------
 
 
+# Which side of the loop produced each event, so a trace reads unambiguously as
+# decision-then-result:
+#   * agent       — a DECISION the model made: its reasoning (assistant_text) or the tool
+#                    it chose to call and with what arguments (tool_call).
+#   * environment — a RESULT the mock environment returned (tool_result content).
+#   * system      — a terminal/control marker (run stopped, or a runtime error).
+EVENT_ORIGIN: dict[str, str] = {
+    "assistant_text": "agent",
+    "tool_call": "agent",
+    "tool_result": "environment",
+    "stop": "system",
+    "error": "system",
+}
+
+
 class TraceEvent(_Base):
     """One event in an agent's execution trace."""
+
+    # Built in-code (never from LLM output), and it exposes a computed ``origin`` field. Use
+    # extra="ignore" so a dumped event — which includes ``origin`` — can be re-validated
+    # (model_dump -> model_validate) when a trace is exported and reloaded.
+    model_config = ConfigDict(extra="ignore")
 
     kind: Literal["assistant_text", "tool_call", "tool_result", "stop", "error"]
     text: str = ""
@@ -299,6 +326,12 @@ class TraceEvent(_Base):
     tool_input: dict[str, Any] | None = None
     tool_result: Any = None
     is_error: bool = False
+
+    @computed_field  # serialized with the event, so the origin is traceable in exported traces
+    @property
+    def origin(self) -> str:
+        """'agent' (a decision), 'environment' (a mock result), or 'system' (a control marker)."""
+        return EVENT_ORIGIN.get(self.kind, "system")
 
 
 class ExecutionTrace(_Base):

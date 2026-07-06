@@ -25,7 +25,19 @@ from sim_harness import llm
 from sim_harness.agent_runner import run_scenario
 from sim_harness.config import get_settings
 from sim_harness.evaluator import evaluate
-from sim_harness.mock_env import EntityStore, MockToolRegistry
+from sim_harness.mock_env import (
+    BACKING_CONTROL,
+    BACKING_CRUD,
+    BACKING_TEMPLATED,
+    OUTPUT_DEVIATES,
+    OUTPUT_MATCH,
+    OUTPUT_PARTIAL,
+    OUTPUT_UNDECLARED,
+    EntityStore,
+    MockToolRegistry,
+    classify_output_backing,
+    match_declared_output,
+)
 from sim_harness.pd_map_import import import_pd_files
 from sim_harness.readiness import DIMENSION_WEIGHTS, build_readiness
 from sim_harness.scenario_builder import build_scenarios
@@ -51,8 +63,10 @@ st.set_page_config(page_title="Agent Simulation Harness", layout="wide")
 settings = get_settings()
 SS = st.session_state
 for key in ("input_text", "input_file_id", "pd", "scenarios", "runs", "evals", "readiness",
-            "run_traces_html", "run_trace_details"):
+            "run_traces_html", "run_trace_details",
+            "manual_store", "manual_reg", "manual_ident"):
     SS.setdefault(key, None)
+SS.setdefault("manual_log", [])
 
 
 # --- theme: black & white, Open Sans body + Lora headings -----------------------
@@ -266,8 +280,21 @@ def _swimlane_html(pd) -> str:
             + "".join(rows) + "</table></div>")
 
 
+def _origin_pill(label: str, color: str) -> str:
+    """A filled pill denoting an event's ORIGIN — Decision (agent) / Result (environment) /
+    System — so a trace reads unambiguously as decision-then-result."""
+    return (f'<span style="font-weight:700;font-size:10px;text-transform:uppercase;'
+            f'letter-spacing:0.6px;color:#ffffff;background:{color};padding:1px 7px;'
+            f'border-radius:3px;margin-right:8px">{label}</span>')
+
+
 def _event_card_html(ev: TraceEvent) -> str | None:
-    """Render one trace event as an HTML card, or None to skip."""
+    """Render one trace event as an HTML card, or None to skip.
+
+    Two orthogonal signals are shown: the left border/background encodes the event *kind*
+    (reasoning / action / result / stop), and the leading pill denotes its *origin* —
+    ``Decision`` (the agent chose this) vs ``Result`` (the environment returned this).
+    """
 
     def h(text: str | None) -> str:
         t = _strip_emojis(text or "")
@@ -275,34 +302,36 @@ def _event_card_html(ev: TraceEvent) -> str | None:
 
     F = "font-family:'Open Sans',system-ui,sans-serif;"
     base = f"padding:10px 14px;margin:5px 0;border-radius:6px;font-size:13px;{F}"
-    badge = "font-weight:700;font-size:10px;text-transform:uppercase;letter-spacing:0.6px;margin-right:8px"
 
     if ev.kind == "assistant_text" and ev.text:
         return (f'<div style="{base}background:#edf2ff;border-left:4px solid #3a7cc7">'
-                f'<span style="{badge}color:#3a7cc7">Agent</span>{h(ev.text)}</div>')
+                f'{_origin_pill("Decision", "#3a7cc7")}'
+                f'<span style="color:#3a7cc7;font-weight:600">agent reasoning</span> &mdash; '
+                f'{h(ev.text)}</div>')
 
     if ev.kind == "tool_call":
         return (f'<div style="{base}background:#fff8ee;border-left:4px solid #c07800">'
-                f'<span style="{badge}color:#c07800">Action</span>'
+                f'{_origin_pill("Decision", "#3a7cc7")}'
+                f'<span style="color:#c07800;font-weight:600">agent calls</span> '
                 f'<code style="font-size:12px;background:transparent">{h(ev.tool_name)}</code>'
                 f' &mdash; {h(_humanize_args(ev.tool_input))}</div>')
 
     if ev.kind == "tool_result":
-        if ev.is_error:
-            color, bg, label = "#c03030", "#fff0f0", "Error"
-        else:
-            color, bg, label = "#1a8a46", "#edfff4", "Result"
+        color, bg = ("#c03030", "#fff0f0") if ev.is_error else ("#1a8a46", "#edfff4")
+        verb = "environment errors" if ev.is_error else "environment returns"
         return (f'<div style="{base}background:{bg};border-left:4px solid {color}">'
-                f'<span style="{badge}color:{color}">{label}</span>'
+                f'{_origin_pill("Result", color)}'
+                f'<span style="color:{color};font-weight:600">{verb}</span> '
                 f'<code style="font-size:12px;background:transparent">{h(ev.tool_name or "")}</code>'
                 f' &mdash; {h(_humanize_result(ev.tool_result, ev.is_error))}</div>')
 
     if ev.kind == "stop":
         return (f'<div style="{base}background:#f4f4f4;border-left:4px solid #aaaaaa;color:#666">'
-                f'<em>Run finished ({h(ev.text)})</em></div>')
+                f'{_origin_pill("System", "#888888")}<em>Run finished ({h(ev.text)})</em></div>')
 
     if ev.kind == "error":
         return (f'<div style="{base}background:#fff0f0;border-left:4px solid #c03030">'
+                f'{_origin_pill("System", "#888888")}'
                 f'<strong style="color:#c03030">Run error:</strong> {h(ev.text)}</div>')
 
     return None
@@ -321,6 +350,8 @@ def _render_trace_detail(sc_label: str, trace) -> None:
             f"Tools called: {called} · "
             f"Stop: {trace.stop_reason or 'unknown'}"
         )
+        st.caption("Each row pairs a **Decision** (the tool + arguments the agent chose) with "
+                   "the **Result** (what the mock environment returned).")
         events = trace.events
         for i, ev in enumerate(events):
             if ev.kind != "tool_call":
@@ -332,10 +363,12 @@ def _render_trace_detail(sc_label: str, trace) -> None:
             st.markdown(f"**{ev.tool_name}**")
             col_in, col_out = st.columns(2)
             with col_in:
-                st.caption("Input")
+                st.caption("Decision — input the agent chose")
                 st.json(ev.tool_input or {})
             with col_out:
-                st.caption("Error" if (res and res.is_error) else "Result")
+                verb = "Result — error from environment" if (res and res.is_error) \
+                    else "Result — output from environment"
+                st.caption(verb)
                 st.json(res.tool_result if res else {})
 
 
@@ -345,6 +378,22 @@ _VERIFY_STATUS_STYLE = {
     SILENT: {"label": "Silent", "color": "#777777", "bg": "#f4f4f4"},
     ORCHESTRATION_MISS: {"label": "Orchestration miss", "color": "#c07800", "bg": "#fff8ee"},
     HALLUCINATED: {"label": "Hallucinated", "color": "#c03030", "bg": "#fff0f0"},
+}
+
+
+# Per-result "how did the mock produce this output" styling (store-backed vs canned).
+_BACKING_STATUS_STYLE = {
+    BACKING_CRUD: {"label": "Store-backed", "color": "#2f6f9f", "bg": "#eef4fb"},
+    BACKING_TEMPLATED: {"label": "Templated", "color": "#6a737d", "bg": "#f0f2f4"},
+    BACKING_CONTROL: {"label": "Built-in", "color": "#999999", "bg": "#f4f4f4"},
+}
+
+# Per-result "does the output match the tool's declared output schema" styling.
+_OUTPUT_STATUS_STYLE = {
+    OUTPUT_MATCH: {"label": "Expected output", "color": "#1a8a46", "bg": "#edfff4"},
+    OUTPUT_PARTIAL: {"label": "Partial output", "color": "#c07800", "bg": "#fff8ee"},
+    OUTPUT_DEVIATES: {"label": "Off-schema output", "color": "#c03030", "bg": "#fff0f0"},
+    OUTPUT_UNDECLARED: {"label": "No declared output", "color": "#999999", "bg": "#f4f4f4"},
 }
 
 
@@ -368,13 +417,18 @@ def _verify_rollup_html(counts: dict) -> str:
             + "".join(chips) + "</div>")
 
 
-def _trace_swimlane_html(sc_label: str, trace) -> str:
+def _trace_swimlane_html(sc_label: str, trace, pd=None) -> str:
     """Render an execution trace as a 3-column swimlane: Agent | Tool called | Result.
 
-    Each tool row carries a nonce-decisive verification badge (VERIFIED / SILENT /
-    ORCHESTRATION_MISS / HALLUCINATED) from :mod:`tool_tracing`, and a per-run rollup of
-    those verdicts sits under the heading — this replaces the old separate sanity-check stage.
+    Each tool row carries three badges: a nonce-decisive *verification* verdict (VERIFIED /
+    SILENT / ORCHESTRATION_MISS / HALLUCINATED, from :mod:`tool_tracing`) proving the call
+    really executed; and — when ``pd`` is supplied — a *backing* verdict (Store-backed /
+    Templated / Built-in) saying how the mock produced the result, plus an *output-conformance*
+    verdict (Expected / Partial / Off-schema / No declared output) saying whether the result
+    matched the shape the tool declares in ``returns_fields``. A per-run rollup of the
+    verification verdicts sits under the heading (this replaces the old sanity-check stage).
     """
+    tool_by_name = {t.name: t for t in pd.tools} if pd is not None else {}
 
     def h(text: str | None) -> str:
         t = _strip_emojis(str(text or ""))
@@ -463,6 +517,45 @@ def _trace_swimlane_html(sc_label: str, trace) -> str:
                 f'background:{style["bg"]};border:1px solid {style["color"]}33;{F}">'
                 f'{style["label"]}</span>')
 
+    def backing_badge(res_ev) -> str:
+        """A chip stating how the mock produced the result: store-backed CRUD vs templated."""
+        if res_ev is None:
+            return ""
+        tool = tool_by_name.get(res_ev.tool_name)
+        status = classify_output_backing(tool)
+        style = _BACKING_STATUS_STYLE[status]
+        titles = {
+            BACKING_CRUD: (f"real CRUD against the {tool.entity} store — grounded and "
+                           f"reproducible" if tool and tool.entity else "real store-backed CRUD"),
+            BACKING_TEMPLATED: ("canned response shaped from declared fields / echoed inputs — "
+                                "the mock does not truly model this tool"),
+            BACKING_CONTROL: "a built-in control tool, not part of the process definition",
+        }
+        return (f'<span title="{h(titles[status])}" style="display:inline-block;font-weight:700;'
+                f'font-size:9px;text-transform:uppercase;letter-spacing:0.5px;border-radius:4px;'
+                f'padding:2px 6px;margin:0 0 6px 4px;color:{style["color"]};'
+                f'background:{style["bg"]};border:1px solid {style["color"]}33;{F}">'
+                f'{style["label"]}</span>')
+
+    def output_badge(res_ev) -> str:
+        """A chip stating whether the result matched the tool's declared output schema."""
+        if res_ev is None:
+            return ""
+        verdict = match_declared_output(
+            tool_by_name.get(res_ev.tool_name), res_ev.tool_result, res_ev.is_error
+        )
+        style = _OUTPUT_STATUS_STYLE[verdict.status]
+        if verdict.declared:
+            title = (f"declared output: {', '.join(verdict.declared)}"
+                     + (f" · missing: {', '.join(verdict.missing)}" if verdict.missing else ""))
+        else:
+            title = "the tool declares no output schema (returns_fields), so nothing to check"
+        return (f'<span title="{h(title)}" style="display:inline-block;font-weight:700;'
+                f'font-size:9px;text-transform:uppercase;letter-spacing:0.5px;border-radius:4px;'
+                f'padding:2px 6px;margin:0 0 6px 4px;color:{style["color"]};'
+                f'background:{style["bg"]};border:1px solid {style["color"]}33;{F}">'
+                f'{style["label"]}</span>')
+
     def result_use(j: int) -> str:
         """A short footer on a result card showing how the agent used it next."""
         if j + 1 >= len(grouped):
@@ -482,9 +575,9 @@ def _trace_swimlane_html(sc_label: str, trace) -> str:
                 f'font-size:11px;color:#3a7cc7;{F}">&#8594; Agent uses this: {" ".join(bits)}</div>')
 
     tbl_rows = [
-        f'<tr>{hdr("Agent", "rgba(200,225,255,0.55)")}'
-        f'{hdr("Tool called", "rgba(255,248,200,0.55)")}'
-        f'{hdr("Result · verification", "rgba(200,240,215,0.55)")}</tr>'
+        f'<tr>{hdr("Agent decision", "rgba(200,225,255,0.55)")}'
+        f'{hdr("Agent decision · tool call", "rgba(255,248,200,0.55)")}'
+        f'{hdr("Environment result · verification", "rgba(200,240,215,0.55)")}</tr>'
     ]
 
     call_idx = 0  # advances once per tool row, indexing into `statuses` in dispatch order
@@ -507,7 +600,8 @@ def _trace_swimlane_html(sc_label: str, trace) -> str:
             badge = ""
             if call_ev is not None and call_idx < len(statuses):
                 s = statuses[call_idx]
-                badge = status_badge(s["status"], s.get("nonce")) + "<br>"
+                badge = (status_badge(s["status"], s.get("nonce"))
+                         + backing_badge(res_ev) + output_badge(res_ev) + "<br>")
                 call_idx += 1
             result_html = badge + result_card(res_ev)
             if res_ev is not None:
@@ -568,23 +662,37 @@ def _render_decisions(pd) -> None:
 
 
 def _render_tools(pd) -> None:
+    """One expander per tool, showing its expected input (parameters) and output (declared
+    result fields) — the schema the agent must call it with, straight from the catalog."""
     for t in pd.tools:
-        st.markdown(f"**{t.name}**")
-        st.write(t.description)
-        if t.parameters:
-            params = ", ".join(
-                f"{p.name} ({p.type}{', required' if p.required else ', optional'})"
-                for p in t.parameters
-            )
-            st.caption(f"Inputs: {params}")
-        line = []
-        if t.returns:
-            line.append(f"Returns {t.returns}.")
+        binding = ""
         if t.entity:
-            line.append(f"Operates on the {t.entity} record" + (f" ({t.operation})." if t.operation else "."))
-        if line:
-            st.caption(" ".join(line))
-        st.markdown("")
+            binding = f" · {t.operation or 'acts'} on {t.entity}"
+        with st.expander(f"{t.name}{binding}"):
+            if t.description:
+                st.write(t.description)
+
+            st.markdown("**Expected input**")
+            if t.parameters:
+                st.table([
+                    {
+                        "parameter": p.name,
+                        "type": p.type,
+                        "required": "yes" if p.required else "no",
+                        "description": _strip_emojis(p.description) or "",
+                    }
+                    for p in t.parameters
+                ])
+            else:
+                st.caption("No input parameters.")
+
+            st.markdown("**Expected output**")
+            if t.returns_fields:
+                st.table([{"field": f, "type": ty} for f, ty in t.returns_fields.items()])
+            elif t.returns:
+                st.caption(_strip_emojis(t.returns))
+            else:
+                st.caption("No declared output fields.")
 
 
 def _render_entities(pd) -> None:
@@ -857,7 +965,7 @@ def _run_all_step(pd, scenarios):
             store = EntityStore(pd, sc)
             st.error(f"Scenario '{sc.name}' failed to run — continuing with the rest.")
             st.exception(exc)
-        html_parts.append(_trace_swimlane_html(sc_label, trace))
+        html_parts.append(_trace_swimlane_html(sc_label, trace, pd))
         details.append((sc_label, trace))
         runs.append((sc, trace, store))
     SS.runs = runs
@@ -901,6 +1009,154 @@ def _run_entire_harness(pd):
     st.success("Full harness run complete — every stage below is populated.")
 
 
+# --- manual tool sandbox (human drives the mock tools, no agent/model) ----------
+# Proves the simulated environment really executes tool calls: the human picks a tool,
+# fills in its inputs, and the SAME MockToolRegistry.dispatch() the agent uses runs it —
+# reads return seeded data, writes mutate the in-memory store, injected faults fire.
+
+
+def _manual_tool_form(tool_schema: dict) -> tuple[dict | None, bool, str | None]:
+    """Render inputs for one tool schema inside a form.
+
+    Returns ``(payload, submitted, error)``: ``payload`` is the coerced input dict (or None
+    if not submitted / invalid), ``submitted`` whether the Call button was pressed, and
+    ``error`` a validation message to show (blank optional fields are omitted, so an upsert
+    with no key takes its create path just like a real agent call would).
+    """
+    name = tool_schema["name"]
+    schema = tool_schema.get("input_schema", {})
+    props = schema.get("properties", {}) or {}
+    required = set(schema.get("required", []) or [])
+    with st.form(key=f"manual_form_{name}"):
+        if tool_schema.get("description"):
+            st.caption(tool_schema["description"])
+        raw: dict[str, tuple[str, object]] = {}
+        for pname, spec in props.items():
+            spec = spec or {}
+            ptype = spec.get("type", "string")
+            label = f"{pname} *" if pname in required else pname
+            help_ = spec.get("description", "")
+            wkey = f"manual_{name}_{pname}"
+            if ptype == "boolean":
+                raw[pname] = ("bool", st.checkbox(label, help=help_, key=wkey))
+            elif ptype in ("object", "array"):
+                raw[pname] = ("json", st.text_area(
+                    label, help=(help_ + "  (enter JSON)").strip(), key=wkey,
+                    placeholder="{}" if ptype == "object" else "[]"))
+            else:
+                raw[pname] = (ptype, st.text_input(label, help=help_, key=wkey))
+        submitted = st.form_submit_button(f"Call {name}", type="primary")
+    if not submitted:
+        return None, False, None
+
+    payload: dict[str, object] = {}
+    for pname, (kind, val) in raw.items():
+        if kind == "bool":
+            payload[pname] = val
+            continue
+        if isinstance(val, str) and val.strip() == "":
+            continue  # omit blank optionals
+        if kind == "json":
+            try:
+                payload[pname] = json.loads(val)
+            except json.JSONDecodeError as exc:
+                return None, True, f"`{pname}` is not valid JSON: {exc}"
+        elif kind == "integer":
+            try:
+                payload[pname] = int(val)
+            except ValueError:
+                return None, True, f"`{pname}` must be an integer."
+        elif kind == "number":
+            try:
+                payload[pname] = float(val)
+            except ValueError:
+                return None, True, f"`{pname}` must be a number."
+        else:
+            payload[pname] = val
+
+    missing = [r for r in required if r not in payload]
+    if missing:
+        return None, True, f"Missing required field(s): {', '.join(missing)}."
+    return payload, True, None
+
+
+def _new_manual_env(pd, scenario):
+    """Build a fresh store + registry for the manual sandbox and clear its call log."""
+    store = EntityStore(pd, scenario)
+    SS.manual_store = store
+    SS.manual_reg = MockToolRegistry(
+        pd, store, scenario, restrict_to_defined_tools=restrict_tools)
+    SS.manual_log = []
+
+
+def _manual_tool_sandbox(pd) -> None:
+    st.subheader("Try the tools yourself (manual tool calling)")
+    st.caption(
+        "Drive the mock environment by hand — no agent, no model. Pick a tool, fill in its "
+        "inputs, and click Call: this runs the *same* dispatch the agent uses, so reads return "
+        "seeded data, writes mutate the in-memory store, and injected faults fire. It proves the "
+        "simulation genuinely executes tool calls rather than just narrating them."
+    )
+
+    scns = SS.scenarios or []
+    options = ["None (plain PD — no faults)"] + [
+        f"{('Happy' if sc.type == 'happy_path' else 'Exception')}: {sc.name}" for sc in scns]
+    choice = st.selectbox(
+        "Environment", options, key="manual_scn_choice",
+        help="Pick a scenario to load its seed data and injected faults, or None for the plain PD.")
+    scenario = None if choice == options[0] else scns[options.index(choice) - 1]
+
+    # Rebuild (and reset the log) whenever the chosen scenario or the restrict-tools flag changes,
+    # so calls accumulate against one consistent store until the user switches or resets.
+    ident = (choice, restrict_tools)
+    if SS.manual_ident != ident or SS.manual_reg is None:
+        _new_manual_env(pd, scenario)
+        SS.manual_ident = ident
+
+    reg, store = SS.manual_reg, SS.manual_store
+    schemas = {s["name"]: s for s in reg.anthropic_tools()}
+    if not schemas:
+        st.info("No tools available in this environment.")
+        return
+
+    left, right = st.columns([1, 1])
+    with left:
+        tool_name = st.selectbox("Tool", list(schemas), key="manual_tool_name")
+        payload, submitted, err = _manual_tool_form(schemas[tool_name])
+        if submitted and err:
+            st.error(err)
+        elif submitted:
+            outcome = reg.dispatch(tool_name, payload)
+            SS.manual_log.insert(0, {
+                "tool": tool_name, "input": payload,
+                "content": outcome.content, "is_error": outcome.is_error})
+        if st.button("Reset environment", key="manual_reset",
+                     help="Rebuild the store from the seed data and clear the call history."):
+            _new_manual_env(pd, scenario)
+            st.rerun()
+    with right:
+        st.markdown("**Current store state**")
+        snap = {n: recs for n, recs in store.snapshot().items() if recs}
+        if snap:
+            for n, recs in snap.items():
+                st.caption(f"{n} — {len(recs)} record(s)")
+                st.table(recs)
+        else:
+            st.caption("Store is empty — create a record to see it appear here.")
+
+    st.markdown("**Call history** (newest first)")
+    if not SS.manual_log:
+        st.caption("No calls yet — pick a tool, fill in its inputs, and click Call.")
+    for i, entry in enumerate(SS.manual_log):
+        status = "❌ error" if entry["is_error"] else "✅ ok"
+        head = f"{status} — {entry['tool']}({_humanize_args(entry['input'])})"
+        with st.expander(head, expanded=(i == 0)):
+            st.markdown("Input")
+            st.json(entry["input"])
+            st.markdown("Result")
+            st.json(entry["content"])
+
+
 pd = SS.pd
 if pd is not None:
     st.write(f"Process: **{pd.name}** ({pd.domain}) — {len(pd.steps)} steps, "
@@ -920,12 +1176,16 @@ if pd is not None:
         _render_steps(pd)
     with c2.expander("Decisions"):
         _render_decisions(pd)
-    with c1.expander("Tools"):
-        _render_tools(pd)
     with c2.expander("Entities (with sample records)"):
         _render_entities(pd)
     with c2.expander("Skills"):
         _render_skills(pd)
+    # Tools render as one expander per tool (so each can show its expected input/output),
+    # which can't live inside another expander — so it gets its own column section.
+    with c1:
+        st.markdown("**Tools**")
+        st.caption("Expand a tool to see its expected input and output.")
+        _render_tools(pd)
 
     st.divider()
     st.markdown("**Run the whole harness in one go**")
@@ -998,11 +1258,20 @@ if scenarios:
             else:
                 st.caption("No injected faults — every tool behaves normally.")
 
+# --- manual tool sandbox (human executes the tool calls, no agent) --------------
+
+if pd is not None:
+    st.divider()
+    _manual_tool_sandbox(pd)
+
 # --- stage 4: run simulation ----------------------------------------------------
 
 if scenarios:
     st.subheader("4. Run simulation")
-    st.caption("Each agent runs live — watch it call its tools (and see the results) in real time.")
+    st.caption("Each agent runs live — watch it call its tools (and see the results) in real time. "
+               "Every step is tagged by origin: a blue **Decision** is the agent's own choice "
+               "(reasoning or a tool call), a green/red **Result** is what the mock environment "
+               "returned.")
     if st.button("Run agent on all scenarios", type="primary"):
         _run_all_step(pd, scenarios)
     if SS.run_traces_html:
