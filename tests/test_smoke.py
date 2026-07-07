@@ -26,6 +26,7 @@ from sim_harness.mock_env import (
     MockToolRegistry,
     classify_output_backing,
     match_declared_output,
+    merge_initial_states,
 )
 from sim_harness.readiness import build_readiness
 from sim_harness.scenario_builder import build_scenarios
@@ -493,3 +494,25 @@ def test_classify_output_backing_crud_vs_templated():
     assert classify_output_backing(inferred) == BACKING_CRUD
     # A call to something outside the PD (e.g. a built-in control tool) has no Tool.
     assert classify_output_backing(None) == BACKING_CONTROL
+
+
+def test_merge_initial_states_seeds_manual_sandbox_from_all_scenarios():
+    """Imported entities ship no sample rows, so the manual sandbox's plain-PD store would be
+    empty and every read tool would return 'no record' — even though scenario runs had data.
+    Merging all scenarios' initial_state gives it a populated world; identical rows dedupe."""
+    def _scn(sid, state):
+        return Scenario(id=sid, name=sid, type="happy_path", goal_prompt="g", initial_state=state)
+    shared = {"txn_id": "T-1", "amount": 10}
+    scns = [
+        _scn("scn_a", {"TransactionRecord": [shared]}),
+        _scn("scn_b", {"TransactionRecord": [shared, {"txn_id": "T-2", "amount": 20}],
+                       "Merchant": [{"merchant_id": "M-1"}]}),
+    ]
+    merged = merge_initial_states(scns)
+    # Shared row appears once (deduped), the distinct one is kept, other entities merge in.
+    assert merged["TransactionRecord"] == [{"txn_id": "T-1", "amount": 10},
+                                           {"txn_id": "T-2", "amount": 20}]
+    assert merged["Merchant"] == [{"merchant_id": "M-1"}]
+    # The merged seed is a deep copy — mutating it must not corrupt a scenario's own state.
+    merged["TransactionRecord"][0]["amount"] = 999
+    assert scns[0].initial_state["TransactionRecord"][0]["amount"] == 10

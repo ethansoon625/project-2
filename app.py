@@ -37,6 +37,7 @@ from sim_harness.mock_env import (
     MockToolRegistry,
     classify_output_backing,
     match_declared_output,
+    merge_initial_states,
 )
 from sim_harness.pd_map_import import import_pd_files
 from sim_harness.readiness import DIMENSION_WEIGHTS, build_readiness
@@ -1081,8 +1082,18 @@ def _manual_tool_form(tool_schema: dict) -> tuple[dict | None, bool, str | None]
 
 
 def _new_manual_env(pd, scenario):
-    """Build a fresh store + registry for the manual sandbox and clear its call log."""
+    """Build a fresh store + registry for the manual sandbox and clear its call log.
+
+    Imported entities carry no seed rows, so the plain-PD ("None") environment would start
+    empty and every read tool would return "no record". When no specific scenario is chosen,
+    seed the store from the union of all generated scenarios' ``initial_state`` so manual
+    reads/updates have data to hit — the same data the agent's runs saw.
+    """
     store = EntityStore(pd, scenario)
+    if scenario is None and SS.scenarios:
+        for entity, records in merge_initial_states(SS.scenarios).items():
+            for record in records:
+                store.insert(entity, record)
     SS.manual_store = store
     SS.manual_reg = MockToolRegistry(
         pd, store, scenario, restrict_to_defined_tools=restrict_tools)
@@ -1099,11 +1110,15 @@ def _manual_tool_sandbox(pd) -> None:
     )
 
     scns = SS.scenarios or []
-    options = ["None (plain PD — no faults)"] + [
+    plain_label = ("Plain PD — all scenarios' seed data, no faults" if scns
+                   else "None (plain PD — no seed data, no faults)")
+    options = [plain_label] + [
         f"{('Happy' if sc.type == 'happy_path' else 'Exception')}: {sc.name}" for sc in scns]
     choice = st.selectbox(
         "Environment", options, key="manual_scn_choice",
-        help="Pick a scenario to load its seed data and injected faults, or None for the plain PD.")
+        help="Pick a specific scenario to load exactly its seed data and injected faults. The "
+        "plain-PD option seeds the store from every scenario's data (imported entities ship no "
+        "sample rows), so read/update tools have records to hit — but injects no faults.")
     scenario = None if choice == options[0] else scns[options.index(choice) - 1]
 
     # Rebuild (and reset the log) whenever the chosen scenario or the restrict-tools flag changes,

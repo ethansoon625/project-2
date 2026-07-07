@@ -80,6 +80,29 @@ class EntityStore:
         return copy.deepcopy(self.records)
 
 
+def merge_initial_states(
+    scenarios: list[Scenario],
+) -> dict[str, list[dict[str, Any]]]:
+    """Union every scenario's ``initial_state`` into one seed dict, per entity.
+
+    Imported entities carry no ``sample_records`` (the catalog defines field schemas, not
+    rows), so the *only* seed data in the system is what scenario generation invents. The
+    manual sandbox's plain-PD environment would otherwise start empty — every read tool
+    returning "no record" even though the agent's scenario runs had data. Merging all
+    scenarios' seeds gives the manual user a populated world to call read/update tools
+    against; identical records (same dict) are de-duplicated so overlapping scenarios don't
+    stack copies.
+    """
+    merged: dict[str, list[dict[str, Any]]] = {}
+    for sc in scenarios:
+        for entity, records in (sc.initial_state or {}).items():
+            bucket = merged.setdefault(entity, [])
+            for record in records:
+                if record not in bucket:
+                    bucket.append(copy.deepcopy(record))
+    return merged
+
+
 @dataclass
 class ToolOutcome:
     """The result of a tool call: a JSON-serializable payload + an error flag."""
