@@ -33,7 +33,7 @@ from sim_harness.scenario_builder import build_scenarios
 from pydantic import ValidationError
 
 from sim_harness.schema import (
-    ExecutionTrace, ProcessDefinition, Scenario, Tool, TraceEvent,
+    Entity, ExecutionTrace, ProcessDefinition, ProcessStep, Scenario, Tool, TraceEvent,
 )
 from sim_harness.llm import _format_errors
 from tests.fakes import FakeClient, tool_response, text_response
@@ -494,6 +494,43 @@ def test_classify_output_backing_crud_vs_templated():
     assert classify_output_backing(inferred) == BACKING_CRUD
     # A call to something outside the PD (e.g. a built-in control tool) has no Tool.
     assert classify_output_backing(None) == BACKING_CONTROL
+
+
+def test_lookup_output_honors_declared_collection_field():
+    """A read tool that declares its results under a named collection (merchants: array,
+    terminal_details: object) returns the rows under THAT name, not the generic `result`, so
+    the output conforms to the declared schema (Expected, not Off-schema). Array -> the list;
+    object -> the single matched record; tools with no such declaration keep `result`."""
+    txn = Entity(name="Rec", key_field="id", fields=["id", "name"],
+                 sample_records=[{"id": "R-1", "name": "a"}, {"id": "R-2", "name": "b"}])
+    array_tool = Tool(name="SearchRecs", description="", entity="Rec", operation="lookup",
+                      returns_fields={"records": "array"})
+    obj_tool = Tool(name="GetRec", description="", entity="Rec", operation="lookup",
+                    returns_fields={"detail": "object"})
+    plain_tool = Tool(name="ListRecs", description="", entity="Rec", operation="lookup")
+    pd = ProcessDefinition(
+        name="x", entities=[txn], tools=[array_tool, obj_tool, plain_tool],
+        steps=[ProcessStep(id="step_a", name="a", description="d",
+                           tools=["SearchRecs", "GetRec", "ListRecs"])],
+    )
+    reg = MockToolRegistry(pd, EntityStore(pd))
+
+    arr = reg.dispatch("SearchRecs", {})
+    assert "result" not in arr.content and len(arr.content["records"]) == 2
+    assert match_declared_output(array_tool, arr.content).status == OUTPUT_MATCH
+
+    obj = reg.dispatch("GetRec", {"id": "R-1"})
+    assert obj.content["detail"] == {"id": "R-1", "name": "a"}  # single record, not a list
+    assert match_declared_output(obj_tool, obj.content).status == OUTPUT_MATCH
+
+    # No single-collection declaration -> the generic `result` envelope is retained.
+    plain = reg.dispatch("ListRecs", {})
+    assert plain.content["result"] and "records" not in plain.content
+
+    # An empty read still conforms: the declared field is present but empty.
+    empty = reg.dispatch("SearchRecs", {"id": "NOPE"})
+    assert empty.content["records"] == []
+    assert match_declared_output(array_tool, empty.content).status == OUTPUT_MATCH
 
 
 def test_merge_initial_states_seeds_manual_sandbox_from_all_scenarios():

@@ -387,7 +387,9 @@ def test_action_tool_returns_schema_shaped_success():
     assert out.content.get("authenticated") is True
     assert "result" not in out.content  # not the calc.formula backend
 
-    # A genuine data read against an empty store still honestly returns nothing.
+    # A genuine data read against an empty store still honestly returns nothing. This
+    # SearchMerchant declares two scalar output fields (not a single collection), so the
+    # generic `result` envelope is retained.
     miss = reg.dispatch("SearchMerchant", {"merchant_id": "X"})
     assert miss.content.get("result") == []
 

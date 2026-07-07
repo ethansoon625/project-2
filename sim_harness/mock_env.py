@@ -358,6 +358,27 @@ class MockToolRegistry:
             return self._dispatch_crud(tool, tool_input)
         return self._dispatch_templated(tool, tool_input)
 
+    @staticmethod
+    def _shape_lookup_output(tool: Tool, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Shape a lookup's return to honor the tool's declared output schema.
+
+        A real read tool declares its results under a named collection (e.g. ``merchants:
+        array`` or ``terminal_details: object``); the generic ``{"result": rows}`` envelope
+        doesn't carry that name, so the result read as off-schema against ``returns_fields``.
+        When the tool declares exactly one array/object output field, file the rows under that
+        name — an ``array`` field gets the full list, an ``object`` field gets the single
+        (first) matched record. Tools with no such single-collection declaration keep the
+        generic ``result`` key.
+        """
+        fields = tool.returns_fields
+        if len(fields) == 1:
+            ((name, json_type),) = fields.items()
+            if json_type == "array":
+                return {name: rows}
+            if json_type == "object":
+                return {name: (rows[0] if rows else {})}
+        return {"result": rows}
+
     def _dispatch_crud(self, tool: Tool, args: dict[str, Any]) -> ToolOutcome:
         entity = tool.entity
         key_field = next((e.key_field for e in self._pd.entities if e.name == entity), None)
@@ -366,9 +387,10 @@ class MockToolRegistry:
         if op == "lookup":
             where = {k: v for k, v in args.items() if v is not None}
             rows = self._store.query(entity, where)
+            payload = self._shape_lookup_output(tool, rows)
             if not rows:
-                return ToolOutcome({"result": [], "note": f"no {entity} record matched {where}"})
-            return ToolOutcome({"result": rows})
+                payload["note"] = f"no {entity} record matched {where}"
+            return ToolOutcome(payload)
 
         if op == "create":
             record = dict(args)
