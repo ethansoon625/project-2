@@ -33,7 +33,7 @@ from sim_harness.scenario_builder import build_scenarios
 from pydantic import ValidationError
 
 from sim_harness.schema import (
-    Entity, ExecutionTrace, ProcessDefinition, ProcessStep, Scenario, Tool, TraceEvent,
+    Entity, ExecutionTrace, ProcessDefinition, ProcessStep, Scenario, Tool, ToolParam, TraceEvent,
 )
 from sim_harness.llm import _format_errors
 from tests.fakes import FakeClient, tool_response, text_response
@@ -494,6 +494,39 @@ def test_classify_output_backing_crud_vs_templated():
     assert classify_output_backing(inferred) == BACKING_CRUD
     # A call to something outside the PD (e.g. a built-in control tool) has no Tool.
     assert classify_output_backing(None) == BACKING_CONTROL
+
+
+def test_injected_failure_is_input_conditional_via_when_args():
+    """A tool can succeed for some inputs and fail for others: an injected failure with
+    `when_args` fires only when the call's input matches, and the most specific match wins."""
+    from sim_harness.schema import InjectedFailure
+    ent = Entity(name="MerchantAccount", key_field="merchant_id", fields=["merchant_id", "name"],
+                 sample_records=[{"merchant_id": "GOOD-1", "name": "Acme"},
+                                 {"merchant_id": "BAD-1", "name": "Evil"}])
+    tool = Tool(name="SearchMerchant", description="", entity="MerchantAccount", operation="lookup",
+                returns_fields={"merchants": "array"},
+                parameters=[ToolParam(name="merchant_id", type="string", required=False)])
+    pd = ProcessDefinition(name="x", entities=[ent], tools=[tool],
+        steps=[ProcessStep(id="step_a", name="a", description="d", tools=["SearchMerchant"])])
+    scenario = Scenario(
+        id="scn_mixed", name="mixed", type="exception_path", goal_prompt="g",
+        injected_failures=[InjectedFailure(
+            tool="SearchMerchant", mode="error", message="Merchant service unavailable.",
+            when_args={"merchant_id": "BAD-1"})],
+    )
+    reg = MockToolRegistry(pd, EntityStore(pd, scenario), scenario)
+
+    # A NON-matching input succeeds: real lookup returns the seeded merchant.
+    good = reg.dispatch("SearchMerchant", {"merchant_id": "GOOD-1"})
+    assert good.is_error is False and good.content["merchants"][0]["merchant_id"] == "GOOD-1"
+
+    # The matching input fails with the injected error, not a lookup.
+    bad = reg.dispatch("SearchMerchant", {"merchant_id": "BAD-1"})
+    assert bad.is_error is True and bad.content["error"] == "Merchant service unavailable."
+
+    # An input the fault doesn't name still goes through the normal (empty) lookup.
+    other = reg.dispatch("SearchMerchant", {"merchant_id": "UNKNOWN"})
+    assert other.is_error is False and other.content["merchants"] == []
 
 
 def test_lookup_output_honors_declared_collection_field():

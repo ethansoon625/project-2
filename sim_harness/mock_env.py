@@ -85,13 +85,12 @@ def merge_initial_states(
 ) -> dict[str, list[dict[str, Any]]]:
     """Union every scenario's ``initial_state`` into one seed dict, per entity.
 
-    Imported entities carry no ``sample_records`` (the catalog defines field schemas, not
-    rows), so the *only* seed data in the system is what scenario generation invents. The
-    manual sandbox's plain-PD environment would otherwise start empty — every read tool
-    returning "no record" even though the agent's scenario runs had data. Merging all
-    scenarios' seeds gives the manual user a populated world to call read/update tools
-    against; identical records (same dict) are de-duplicated so overlapping scenarios don't
-    stack copies.
+    Bundled-catalog entities now carry baked ``sample_records`` (see
+    :mod:`sim_harness.catalog_fixtures`), so the plain-PD manual sandbox is already populated
+    for those. This still matters for entities that have NO baked seed but do appear in a
+    scenario's ``initial_state`` — merging all scenarios' seeds gives the manual user a
+    populated world to call read/update tools against for those too. Identical records (same
+    dict) are de-duplicated so overlapping scenarios don't stack copies.
     """
     merged: dict[str, list[dict[str, Any]]] = {}
     for sc in scenarios:
@@ -238,6 +237,7 @@ class MockToolRegistry:
         store: EntityStore,
         scenario: Scenario | None = None,
         restrict_to_defined_tools: bool = False,
+        use_catalog_fixtures: bool = True,
     ):
         # Lazy import breaks the mock_env <-> control_tools cycle (that module imports
         # ToolOutcome / _infer_operation / _compare from here).
@@ -246,9 +246,17 @@ class MockToolRegistry:
         self._pd = pd
         self._store = store
         self._tools = {t.name: t for t in pd.tools}
-        self._failures: dict[str, InjectedFailure] = {}
-        if scenario:
-            self._failures = {f.tool: f for f in scenario.injected_failures}
+        # A list (not a dict keyed by tool) so one tool can carry several faults with
+        # different ``when_args`` — succeed for some inputs, fail for others.
+        self._failures: list[InjectedFailure] = list(scenario.injected_failures) if scenario else []
+        # Baked-in bespoke handlers for the bundled-catalog tools whose behavior the generic
+        # mock can't express (no entity, or date-range / free-text params). Lazily imported
+        # (catalog_fixtures must not import this module) and bound only for tools this PD
+        # defines; disable with use_catalog_fixtures=False to fall back to generic dispatch.
+        self._fixture_handlers: dict[str, Any] = {}
+        if use_catalog_fixtures:
+            from sim_harness.catalog_fixtures import TOOL_HANDLERS
+            self._fixture_handlers = {n: h for n, h in TOOL_HANDLERS.items() if n in self._tools}
         # When restricted, the agent is offered ONLY the process's own (file-defined) tools;
         # the built-in control tools are neither advertised nor reserved.
         self._restrict = restrict_to_defined_tools
@@ -303,14 +311,22 @@ class MockToolRegistry:
         for t in self._pd.tools:
             if t.name in self._reserved:
                 continue  # shadowed by a built-in of the same name
-            failure = self._failures.get(t.name)
+            faults = [f for f in self._failures if f.tool == t.name]
             note = None
-            if failure is not None:
-                note = (f"forced to error: {failure.message}" if failure.mode == "error"
-                        else f"forced to return no data: {failure.message}")
+            if faults:
+                parts = []
+                for f in faults:
+                    verb = "error" if f.mode == "error" else "return no data"
+                    cond = (" when " + ", ".join(f"{k}={v}" for k, v in f.when_args.items())
+                            if f.when_args else " (every call)")
+                    parts.append(f"forced to {verb}{cond}: {f.message}")
+                note = "; ".join(parts)
+            behavior = self._pd_tool_behavior(t)
+            if t.name in self._fixture_handlers:
+                behavior = f"{behavior} · fixture-backed (baked output)"
             out.append(ToolDescriptor(
                 name=t.name, category="Process tool",
-                behavior=self._pd_tool_behavior(t), entity=t.entity, failure=note))
+                behavior=behavior, entity=t.entity, failure=note))
         return out
 
     def _pd_tool_behavior(self, tool: Tool) -> str:
@@ -336,6 +352,18 @@ class MockToolRegistry:
 
     # ----- dispatch --------------------------------------------------------
 
+    def _matching_failure(self, name: str, args: dict[str, Any]) -> InjectedFailure | None:
+        """The injected fault that applies to this call, if any.
+
+        A fault applies when its tool matches and its ``when_args`` is a subset of the call's
+        input (an empty ``when_args`` matches every call). When several apply, the most
+        specific one — the most ``when_args`` keys — wins, so a per-input fault beats a
+        catch-all on the same tool.
+        """
+        matches = [f for f in self._failures
+                   if f.tool == name and _records_match(args, f.when_args)]
+        return max(matches, key=lambda f: len(f.when_args), default=None)
+
     def dispatch(self, name: str, tool_input: dict[str, Any]) -> ToolOutcome:
         # Built-in control tools are always reliable (no injected faults) and take
         # precedence over any same-named PD tool.
@@ -346,11 +374,17 @@ class MockToolRegistry:
         if tool is None:
             return ToolOutcome({"error": f"unknown tool '{name}'"}, is_error=True)
 
-        failure = self._failures.get(name)
+        failure = self._matching_failure(name, tool_input)
         if failure is not None:
             if failure.mode == "error":
                 return ToolOutcome({"error": failure.message}, is_error=True)
             return ToolOutcome({"result": [], "note": failure.message})  # empty
+
+        # Baked-in fixture handler (checked AFTER injected failures, so faults still win).
+        handler = self._fixture_handlers.get(name)
+        if handler is not None:
+            content, is_error = handler(tool_input, self._store)
+            return ToolOutcome(content, is_error=is_error)
 
         # Entity-bound tools run real CRUD against the store; everything else returns a
         # deterministic response shaped by the tool's declared output fields.

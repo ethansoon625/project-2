@@ -269,11 +269,23 @@ class ToolCallCheck(_Base):
 
 
 class InjectedFailure(_Base):
-    """A fault injected into a mock tool to drive an exception path."""
+    """A fault injected into a mock tool to drive an exception path.
+
+    By default the fault fires on *every* call to ``tool``. Set ``when_args`` to make it
+    input-conditional: the fault fires only when the call's input contains every key/value in
+    ``when_args`` (loose equality), so the same tool can succeed for some inputs and fail for
+    others. When several failures match one call, the most specific (most ``when_args`` keys)
+    wins.
+    """
 
     tool: str
     mode: Literal["error", "empty"] = "error"
     message: str = "Injected failure: the system is unavailable."
+    when_args: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Fire only when the tool input contains every key/value here (loose "
+        "equality). Empty = fire on every call to the tool.",
+    )
 
 
 class Scenario(_Base):

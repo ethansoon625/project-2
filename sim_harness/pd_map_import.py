@@ -498,6 +498,11 @@ def _tool_from_def(td: dict, entities_tokens: dict[str, list[str]]) -> Tool:
 
 
 def _entity_from_def(ed: dict) -> Entity:
+    # Lazy import: catalog_fixtures must stay free of pd_map_import/mock_env imports, and a
+    # top-level import here would couple import time. Deep-copy so the module constant can't be
+    # mutated by store writes; a scenario's initial_state still overrides this (EntityStore).
+    from sim_harness.catalog_fixtures import SEED_RECORDS
+
     schema = ed.get("schema") or {}
     key_field = next((f for f, s in schema.items() if (s or {}).get("is_identifier")), None)
     return Entity(
@@ -505,7 +510,7 @@ def _entity_from_def(ed: dict) -> Entity:
         description=ed.get("description", ""),
         fields=list(schema),
         key_field=key_field,
-        sample_records=[],
+        sample_records=copy.deepcopy(SEED_RECORDS.get(ed["name"], [])),
     )
 
 
