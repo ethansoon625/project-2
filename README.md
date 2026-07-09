@@ -4,8 +4,9 @@ A prototype **browser app** that tests whether an LLM agent can actually execute
 discovered business process — and whether that process is ready for automation.
 
 You provide a Process Discovery export as JSON — a `process_definition.json` workflow
-graph, optionally with a mined `all_map.json`; the tool and entity definitions come from
-the bundled `global_catalog.json`. The harness:
+graph together with a `global_catalog.json` that defines its tools and entities (required
+session input; an example lives in `examples/global_catalog.json`), optionally with a mined
+`all_map.json`. The harness:
 
 1. **Imports the normalized Process Discovery (PD) output** from the uploaded JSON — a
    process map of ordered steps, decision points, tools, entities (with sample records),
@@ -22,8 +23,8 @@ the bundled `global_catalog.json`. The harness:
 
 ```
 process_definition.json ──► PD import ──► normalized PD ──► scenario builder ──┐
-(+ optional all_map.json;   (deterministic) (steps, tools,    (scenarios +      │
- bundled global_catalog)                     entities,         mock tools +     │
+(+ global_catalog.json;     (deterministic) (steps, tools,    (scenarios +      │
+ + optional all_map.json)                    entities,         mock tools +     │
                                               decisions)        rubric)          │
                                                                                  ▼
  readiness report ◄── evaluator ◄── agent runner (tool-use loop) ◄── mock env
@@ -48,8 +49,9 @@ cp .env.example .env        # then set ANTHROPIC_API_KEY
 streamlit run app.py
 ```
 
-This opens the app in your browser. Upload a `process_definition.json` (optionally with an
-`all_map.json`) — the bundled `global_catalog.json` supplies the tools and entities — then
+This opens the app in your browser. Upload a `process_definition.json` **and** a
+`global_catalog.json` (which supplies the tools and entities; optionally add an
+`all_map.json`) — then
 step through: **Build scenarios → Run simulation → Evaluate → Build readiness report**, or
 click **Run entire harness end-to-end** to chain them in one go. You can also paste/override
 the model names and API key in the sidebar.
@@ -66,7 +68,7 @@ sim_harness/
                         generation with retry
   prompts.py            Prompt templates + tool names
   pd_map_import.py      Process Discovery JSON export -> validated ProcessDefinition
-                        (+ bundled global_catalog.json)
+                        (uploaded process_definition.json + global_catalog.json)
   scenario_builder.py   ProcessDefinition -> scenarios (+ PD reconciliation)
   mock_env.py           EntityStore + MockToolRegistry (deterministic, injectable faults)
   agent_runner.py       Claude tool-use loop + trace capture

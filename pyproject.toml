@@ -20,7 +20,5 @@ dependencies = [
 packages = ["sim_harness"]
 py-modules = ["tool_tracing"]
 
-[tool.setuptools.package-data]
-# Ship the bundled global_catalog.json (and any future package JSON) inside the wheel, so the
-# bundled-catalog path in pd_map_import works for an installed package, not just from source.
-sim_harness = ["*.json"]
+# No package-data: the tool catalog (global_catalog.json) is a session input the user uploads,
+# not a packaged resource — an example lives in examples/global_catalog.json.

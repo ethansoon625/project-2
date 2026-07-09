@@ -15,7 +15,7 @@ from typing import Callable
 
 from sim_harness import llm
 from sim_harness.config import get_settings
-from sim_harness.mock_env import EntityStore, MockToolRegistry
+from sim_harness.mock_env import TOOL_CALL_NAME, EntityStore, MockToolRegistry
 from sim_harness.prompts import (
     AGENT_SYSTEM_PROMPT,
     AGENT_SYSTEM_PROMPT_RESTRICTED,
@@ -68,22 +68,43 @@ def run_scenario(
     reset_log()
 
     def capture_trace() -> None:
-        """Snapshot the tool-tracing inputs onto the trace for per-step verification."""
-        trace.api_messages = [dict(m) for m in messages if m.get("role") == "assistant"]
+        """Snapshot the tool-tracing inputs onto the trace for per-step verification.
+
+        Assistant ``tool_use`` blocks are unwrapped from the ``tool_call`` envelope to the
+        real tool name/args they invoked, so downstream reconciliation (which matches the
+        transcript against the executed log by name + args) sees real tool names — the
+        wrapper is a transport detail the tracing layer never has to know about.
+        """
+        trace.api_messages = [
+            _unwrap_assistant_message(m) for m in messages if m.get("role") == "assistant"
+        ]
         trace.tool_trace_log = [dict(r) for r in TOOL_CALL_LOG]
+
+    def _unwrap_assistant_message(m: dict) -> dict:
+        content = m.get("content")
+        if not isinstance(content, list):
+            return dict(m)
+        blocks = []
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == TOOL_CALL_NAME:
+                real_name, real_args = registry.unwrap_call(b.get("name"), b.get("input") or {})
+                blocks.append({**b, "name": real_name, "input": real_args})
+            else:
+                blocks.append(b)
+        return {**m, "content": blocks}
 
     messages: list[dict] = [{"role": "user", "content": scenario.goal_prompt}]
 
     try:
         for turn in range(max_turns):
             trace.turns = turn + 1
-            response = client.messages.create(
-                model=model,
-                max_tokens=MAX_TOKENS,
-                system=system,
-                tools=tools,
-                messages=messages,
+            create_kwargs = dict(
+                model=model, max_tokens=MAX_TOKENS, system=system, tools=tools, messages=messages
             )
+            # Omit temperature unless configured — current models reject the deprecated param.
+            if settings.temperature is not None:
+                create_kwargs["temperature"] = settings.temperature
+            response = client.messages.create(**create_kwargs)
             stop_reason = getattr(response, "stop_reason", None) or ""
 
             text = llm.text_of(response)
@@ -101,13 +122,16 @@ def run_scenario(
             messages.append({"role": "assistant", "content": llm.serialize_content(response.content)})
             tool_results = []
             for tu in tool_uses:
-                tool_input = dict(tu.input)
-                emit(TraceEvent(kind="tool_call", tool_name=tu.name, tool_input=tool_input))
-                outcome = registry.dispatch(tu.name, tool_input)
+                # The agent invokes every tool through the single `tool_call` function; unwrap
+                # it to the real tool name + arguments so the trace, dispatch, and tracing log
+                # all record the actual tool (not the wrapper).
+                tool_name, tool_input = registry.unwrap_call(tu.name, dict(tu.input))
+                emit(TraceEvent(kind="tool_call", tool_name=tool_name, tool_input=tool_input))
+                outcome = registry.dispatch(tool_name, tool_input)
                 emit(
                     TraceEvent(
                         kind="tool_result",
-                        tool_name=tu.name,
+                        tool_name=tool_name,
                         tool_result=outcome.content,
                         is_error=outcome.is_error,
                     )
@@ -115,7 +139,7 @@ def run_scenario(
                 # Log the real dispatch and nonce-stamp the content the agent sees, so per-step
                 # verification can reconcile claimed-vs-executed and check grounding.
                 sent_content = record_dispatch(
-                    tu.name, tool_input, outcome.content, outcome.is_error
+                    tool_name, tool_input, outcome.content, outcome.is_error
                 )
                 tool_results.append(
                     {

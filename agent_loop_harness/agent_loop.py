@@ -3,7 +3,7 @@
     python agent_loop.py        # runs the sample task below
 
 No bespoke loader or mock executor — this reuses the real sim_harness pieces:
-  * tools come from the real sim_harness/global_catalog.json (the authoritative catalog),
+  * tools come from examples/global_catalog.json (an example catalog),
     parsed into a ProcessDefinition with the existing pd_map_import helpers;
   * tool calls are executed by sim_harness.mock_env.MockToolRegistry — deterministic
     CRUD against an EntityStore plus the built-in control tools — the same dispatch the
@@ -27,7 +27,7 @@ sys.path.insert(0, str(_ROOT))
 from sim_harness.mock_env import EntityStore, MockToolRegistry
 from sim_harness.pd_map_import import catalog_to_pd
 
-CATALOG = _ROOT / "sim_harness" / "global_catalog.json"
+CATALOG = _ROOT / "examples" / "global_catalog.json"
 
 # You specified `claude-opus-4-6` (valid, active). Latest / most capable Opus is
 # `claude-opus-4-8` — change this one line to switch.
@@ -48,7 +48,7 @@ def run(task: str) -> None:
 
     client = anthropic.Anthropic()        # reads ANTHROPIC_API_KEY from the env
     registry = build_registry()
-    tools = registry.anthropic_tools()    # catalog tools + built-in control tools
+    tools = registry.anthropic_tools()    # the single `tool_call` function (table in its schema)
     messages: list[dict] = [{"role": "user", "content": task}]
     call_log: list[dict] = []             # (turn, tool, input, output) per call
 
@@ -79,13 +79,15 @@ def run(task: str) -> None:
         for block in response.content:
             if block.type != "tool_use":
                 continue
-            tool_input = dict(block.input)
-            outcome = registry.dispatch(block.name, tool_input)  # ToolOutcome(content, is_error)
+            # The agent calls every tool through the single `tool_call` function; unwrap it
+            # to the real tool name + arguments before dispatching.
+            tool_name, tool_input = registry.unwrap_call(block.name, dict(block.input))
+            outcome = registry.dispatch(tool_name, tool_input)  # ToolOutcome(content, is_error)
             tag = "ERROR " if outcome.is_error else ""
-            print(f"  [mock] {block.name}({json.dumps(tool_input)}) -> "
+            print(f"  [mock] {tool_name}({json.dumps(tool_input)}) -> "
                   f"{tag}{json.dumps(outcome.content, default=str)}")
             call_log.append(
-                {"turn": turn, "tool": block.name, "input": tool_input,
+                {"turn": turn, "tool": tool_name, "input": tool_input,
                  "output": outcome.content, "is_error": outcome.is_error}
             )
             tool_results.append(

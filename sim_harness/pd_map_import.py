@@ -10,20 +10,16 @@ stats and an ``analysis`` block, but no names, descriptions, or tools) is a thin
 tool-free fallback source.
 
 :func:`import_pd_files` is the entry point: it builds a ProcessDefinition from an uploaded
-``process_definition.json`` (+ optional mined map), resolving tools/entities from the bundled
-``global_catalog.json`` (or one uploaded alongside). :func:`import_global_catalog` handles a
-lone catalog (tools + entities, no workflow graph). Steps map to steps, transitions/edges to
-``next_step_ids``, and decision nodes to ``DecisionPoint``s. Everything stays deterministic.
+``process_definition.json`` (+ optional mined map), resolving tools/entities from a
+``global_catalog.json`` **uploaded alongside** it (required — the catalog is not bundled).
+:func:`import_global_catalog` handles a lone catalog (tools + entities, no workflow graph).
+Steps map to steps, transitions/edges to ``next_step_ids``, and decision nodes to
+``DecisionPoint``s. Everything stays deterministic.
 """
 
 from __future__ import annotations
 
-import copy
-import json
-import os
 import re
-from functools import lru_cache
-from importlib import resources
 from typing import Any
 
 from sim_harness.schema import (
@@ -73,36 +69,14 @@ _CATALOG_ONLY_MSG = (
 _NEEDS_DEFINITION_MSG = (
     "Nothing to simulate. Upload a process_definition.json (a workflow graph with "
     "'workflow_steps'); an all_map.json / process_map.json may accompany it for mined "
-    "statistics. The global_catalog is bundled with the harness — you don't need to upload it."
+    "statistics, and a global_catalog.json to define the tools/entities."
 )
 
-# The authoritative tool/entity/skill definitions ship inside the package, so callers only
-# need to supply the workflow graph (process_definition.json) and, optionally, a mined map.
-_BUNDLED_CATALOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "global_catalog.json")
-
-
-@lru_cache(maxsize=1)
-def _load_bundled_catalog_cached() -> dict:
-    # importlib.resources locates the file as package data — so it works from an installed
-    # wheel (where it lives inside the package, not beside a source file) as well as from a
-    # source checkout. Fall back to the on-disk path for any unusual loader/layout.
-    try:
-        text = (
-            resources.files("sim_harness").joinpath("global_catalog.json").read_text(encoding="utf-8")
-        )
-        return json.loads(text)
-    except (FileNotFoundError, ModuleNotFoundError, AttributeError):
-        with open(_BUNDLED_CATALOG_PATH, encoding="utf-8") as fh:
-            return json.load(fh)
-
-
-def load_bundled_catalog() -> dict:
-    """Load the ``global_catalog.json`` bundled with the package.
-
-    Read and parsed once, then memoized; returns a deep copy so a caller that mutates the
-    result can't corrupt the cached catalog (or another caller's copy).
-    """
-    return copy.deepcopy(_load_bundled_catalog_cached())
+_NEEDS_CATALOG_MSG = (
+    "Upload a global_catalog.json alongside the process_definition.json — its "
+    "'tool_definitions' and 'entity_definitions' define the tools the agent may use. "
+    "The catalog is no longer bundled with the harness; it is a required session input."
+)
 
 
 def import_global_catalog(data: Any) -> ProcessDefinition:
@@ -119,16 +93,16 @@ def import_global_catalog(data: Any) -> ProcessDefinition:
 
 
 def import_pd_files(datas: list[Any], catalog: dict | None = None) -> ProcessDefinition:
-    """Build a ProcessDefinition from an uploaded process_definition.json (+ optional map).
+    """Build a ProcessDefinition from an uploaded process_definition.json + global_catalog.json.
 
-    The ``global_catalog.json`` is bundled with the package, so callers supply only the
-    workflow graph (``process_definition.json``) and, optionally, a mined map
-    (``all_map.json`` / ``process_map.json``) whose statistics get layered onto the steps.
-    Tools and entities always come from the catalog — never invented here.
+    Callers supply the workflow graph (``process_definition.json``), a ``global_catalog.json``
+    that defines its tools/entities (required — it is a session input, not bundled), and,
+    optionally, a mined map (``all_map.json`` / ``process_map.json``) whose statistics get
+    layered onto the steps. Tools and entities always come from the catalog — never invented here.
 
-    A ``global_catalog`` uploaded among ``datas`` (or passed explicitly) overrides the bundled
-    one. If no process_definition is supplied, an uploaded catalog still yields a tools+entities
-    process (no steps); with neither a definition nor an uploaded catalog, this raises.
+    If no process_definition is supplied, an uploaded catalog alone still yields a
+    tools+entities process (no steps). With a definition but no catalog (uploaded or passed
+    explicitly), this raises — the tool set must be provided.
     """
     dicts = [d for d in datas if isinstance(d, dict)]
     uploaded_catalog = next((d for d in dicts if looks_like_global_catalog(d)), None)
@@ -136,14 +110,15 @@ def import_pd_files(datas: list[Any], catalog: dict | None = None) -> ProcessDef
 
     if definition is None:
         # No workflow graph uploaded. An uploaded catalog still builds a tools+entities PD;
-        # otherwise there is nothing to simulate — raise WITHOUT touching the bundled file,
-        # so a missing/malformed bundle can't shadow this clear error.
+        # otherwise there is nothing to simulate.
         if uploaded_catalog is not None:
             return catalog_to_pd(uploaded_catalog)
         raise ValueError(_NEEDS_DEFINITION_MSG)
 
-    # A definition exists: resolve the catalog (explicit > uploaded > bundled-on-disk) only now.
-    catalog = catalog or uploaded_catalog or load_bundled_catalog()
+    # A definition exists: it needs a catalog (explicit or uploaded) to define its tools.
+    catalog = catalog or uploaded_catalog
+    if catalog is None:
+        raise ValueError(_NEEDS_CATALOG_MSG)
     pd = process_definition_snake_to_pd(definition, catalog)
     snake_map = next((d for d in dicts if looks_like_snake_process_map(d)), None)
     if snake_map is not None:
@@ -498,11 +473,8 @@ def _tool_from_def(td: dict, entities_tokens: dict[str, list[str]]) -> Tool:
 
 
 def _entity_from_def(ed: dict) -> Entity:
-    # Lazy import: catalog_fixtures must stay free of pd_map_import/mock_env imports, and a
-    # top-level import here would couple import time. Deep-copy so the module constant can't be
-    # mutated by store writes; a scenario's initial_state still overrides this (EntityStore).
-    from sim_harness.catalog_fixtures import SEED_RECORDS
-
+    # The catalog defines field *schemas*, not data, so entities carry no seed rows: the only
+    # seed data in the system is a scenario's LLM-generated initial_state (EntityStore).
     schema = ed.get("schema") or {}
     key_field = next((f for f, s in schema.items() if (s or {}).get("is_identifier")), None)
     return Entity(
@@ -510,7 +482,7 @@ def _entity_from_def(ed: dict) -> Entity:
         description=ed.get("description", ""),
         fields=list(schema),
         key_field=key_field,
-        sample_records=copy.deepcopy(SEED_RECORDS.get(ed["name"], [])),
+        sample_records=[],
     )
 
 

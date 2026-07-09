@@ -106,6 +106,7 @@ def generate_structured(
     tool_description: str = "Emit the result.",
     max_tokens: int = 8000,
     max_retries: int = 3,
+    temperature: float | None = None,
 ) -> T:
     """Force a tool call whose input is validated against ``schema``, retrying on errors.
 
@@ -124,7 +125,7 @@ def generate_structured(
     last_errors: list[str] = []
 
     for attempt in range(max_retries + 1):
-        response = client.messages.create(
+        create_kwargs = dict(
             model=model,
             max_tokens=max_tokens,
             system=cached_system(system),
@@ -132,6 +133,10 @@ def generate_structured(
             tool_choice={"type": "tool", "name": tool_name},
             messages=messages,
         )
+        # Omit temperature unless configured — current models reject the deprecated param.
+        if temperature is not None:
+            create_kwargs["temperature"] = temperature
+        response = client.messages.create(**create_kwargs)
         extracted = extract_tool_use(response, tool_name)
         if extracted is None:
             last_errors = [f"model did not call {tool_name}"]

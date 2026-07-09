@@ -1,7 +1,7 @@
 """Browser app for the Agent Simulation Harness for Process Discovery.
 
-Flow: upload a process_definition.json (optionally an all_map.json; tools/entities come from
-the bundled global_catalog.json) -> build simulation scenarios -> run an LLM agent (with live
+Flow: upload a process_definition.json and a global_catalog.json (tools/entities; optionally
+an all_map.json) -> build simulation scenarios -> run an LLM agent (with live
 traces) -> evaluate -> automation-readiness report that contrasts the original input with
 where the agent can improve. Artifacts are carried between stages in ``st.session_state``.
 
@@ -876,17 +876,18 @@ if not key_ok:
 
 
 st.subheader("1. Process input")
-st.caption("Drop a `process_definition.json` Process Discovery export (its workflow graph) — "
-           "optionally alongside an `all_map.json` for mined statistics. The `global_catalog.json` "
-           "is bundled with the harness, so you don't need to upload it: its defined tools and "
-           "entities are resolved automatically.")
+st.caption("Drop a `process_definition.json` Process Discovery export (its workflow graph) "
+           "**together with** a `global_catalog.json` that defines its tools and entities — the "
+           "uploaded catalog is the applicable tool set for this session. Optionally add an "
+           "`all_map.json` for mined statistics.")
 uploaded = st.file_uploader(
     "Process input",
     type=["json"],
     label_visibility="collapsed",
     accept_multiple_files=True,
-    help="Upload a process_definition.json (must contain workflow_steps). Add an all_map.json / "
-    "process_map.json for mined stats. The global_catalog is bundled and applied automatically.",
+    help="Upload a process_definition.json (must contain workflow_steps) AND a global_catalog.json "
+    "(tool_definitions / entity_definitions — required, defines the usable tools). Add an "
+    "all_map.json / process_map.json for mined stats.",
 )
 _file_id = ",".join(sorted(f.file_id for f in uploaded)) if uploaded else None
 if uploaded and _file_id != SS.input_file_id:
@@ -1129,7 +1130,9 @@ def _manual_tool_sandbox(pd) -> None:
         SS.manual_ident = ident
 
     reg, store = SS.manual_reg, SS.manual_store
-    schemas = {s["name"]: s for s in reg.anthropic_tools()}
+    # The per-tool schema table (not the single `tool_call` wrapper the agent sees): the
+    # manual sandbox renders one input form per tool and dispatches it by its real name.
+    schemas = {s["name"]: s for s in reg.tool_schemas()}
     if not schemas:
         st.info("No tools available in this environment.")
         return

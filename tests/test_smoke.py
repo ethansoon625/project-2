@@ -36,7 +36,7 @@ from sim_harness.schema import (
     Entity, ExecutionTrace, ProcessDefinition, ProcessStep, Scenario, Tool, ToolParam, TraceEvent,
 )
 from sim_harness.llm import _format_errors
-from tests.fakes import FakeClient, tool_response, text_response
+from tests.fakes import FakeClient, tool_response, text_response, wrapped_tool_response
 
 FIXTURE = Path(__file__).parent / "fixtures" / "refund_pd.json"
 
@@ -112,14 +112,21 @@ def test_create_mints_missing_key_so_update_by_key_succeeds(pd: ProcessDefinitio
 
 
 def test_anthropic_tool_schemas(pd: ProcessDefinition):
+    from sim_harness.mock_env import TOOL_CALL_NAME
+
     reg = MockToolRegistry(pd, EntityStore(pd))
-    schemas = {t["name"]: t for t in reg.anthropic_tools()}
-    # PD tools + the three generic control tools (decision routing / condition / permission).
+    # The per-tool schema table: PD tools + the three generic control tools.
+    schemas = {t["name"]: t for t in reg.tool_schemas()}
     assert set(schemas) == {
         "lookup_order", "check_refund_policy", "issue_refund", "notify_customer",
         "get_decision_options", "evaluate_condition", "check_permission",
     }
     assert schemas["issue_refund"]["input_schema"]["required"] == ["refund_id", "order_id", "amount"]
+
+    # The agent itself is offered a SINGLE `tool_call` function whose enum lists those tools.
+    offered = reg.anthropic_tools()
+    assert [t["name"] for t in offered] == [TOOL_CALL_NAME]
+    assert set(offered[0]["input_schema"]["properties"]["tool_name"]["enum"]) == set(schemas)
 
 
 # --- control tools (deterministic, no LLM) --------------------------------------
@@ -294,6 +301,48 @@ def _happy_scenario() -> Scenario:
     )
 
 
+class _RecMessages:
+    def __init__(self, resp):
+        self.resp, self.calls = resp, []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.resp
+
+
+class _RecClient:
+    def __init__(self, resp):
+        self.messages = _RecMessages(resp)
+
+
+def test_temperature_omitted_by_default(pd: ProcessDefinition):
+    """Current Claude models deprecate `temperature` (400 if sent), so it must default to
+    None and be OMITTED from messages.create unless explicitly configured."""
+    from sim_harness.config import get_settings
+
+    assert get_settings().temperature is None
+    client = _RecClient(text_response("done"))
+    run_scenario(pd, _happy_scenario(), client=client, restrict_to_defined_tools=True)
+    assert client.messages.calls and "temperature" not in client.messages.calls[0]
+
+
+def test_temperature_forwarded_when_set():
+    """When a temperature IS configured, it's forwarded to messages.create (for older models
+    that still accept it); None omits it."""
+    from sim_harness.llm import generate_structured
+    from sim_harness.schema import Tool  # any simple schema with required fields
+
+    rec = _RecClient(tool_response("emit", {"name": "x", "description": "y"}))
+    generate_structured(rec, model="m", system="s", user_message="u", tool_name="emit",
+                        schema=Tool, temperature=0.0)
+    assert rec.messages.calls[0]["temperature"] == 0.0
+
+    rec2 = _RecClient(tool_response("emit", {"name": "x", "description": "y"}))
+    generate_structured(rec2, model="m", system="s", user_message="u", tool_name="emit",
+                        schema=Tool)  # default None
+    assert "temperature" not in rec2.messages.calls[0]
+
+
 def test_agent_run_happy_path(pd: ProcessDefinition):
     sc = _happy_scenario()
     client = FakeClient([
@@ -313,6 +362,32 @@ def test_agent_run_happy_path(pd: ProcessDefinition):
     assert ev.process_adherence.score == pytest.approx(1.0)
     assert 0.0 <= ev.failure_handling.score <= 1.0
     assert 0.0 <= ev.overall() <= 1.0
+
+
+def test_agent_run_through_single_tool_call_wrapper(pd: ProcessDefinition):
+    """The agent invokes tools through the single `tool_call` function; the runner unwraps
+    each to the real tool. The trace, the store write, and the captured api_messages (used
+    by tool-tracing) must all reflect the REAL tool names, not the wrapper."""
+    sc = _happy_scenario()
+    client = FakeClient([
+        wrapped_tool_response("lookup_order", {"order_id": "ORD-1"}, id="t1", text="Looking up."),
+        wrapped_tool_response("issue_refund", {"refund_id": "REF-1", "order_id": "ORD-1", "amount": 50}, id="t2"),
+        text_response("Refund REF-1 issued."),
+    ])
+    trace, store = run_scenario(pd, sc, client=client)
+
+    assert trace.stop_reason == "end_turn"
+    assert trace.called_tool_names() == ["lookup_order", "issue_refund"]  # real names, unwrapped
+    assert store.query("Refund", {"refund_id": "REF-1"})  # the real tool actually ran
+    # The captured transcript is unwrapped, so reconciliation matches the executed log.
+    emitted = [
+        b["name"]
+        for m in trace.api_messages
+        for b in (m.get("content") or [])
+        if isinstance(b, dict) and b.get("type") == "tool_use"
+    ]
+    assert emitted == ["lookup_order", "issue_refund"]
+    assert all(e["name"] != "tool_call" for e in trace.tool_trace_log)
 
 
 def test_tool_call_argument_assertions(pd: ProcessDefinition):

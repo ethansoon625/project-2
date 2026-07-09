@@ -5,8 +5,11 @@ are reproducible and the whole pipeline is unit-testable offline.
 
 * :class:`EntityStore` holds records per entity, seeded from the PD sample records and
   overridden by a scenario's ``initial_state``. It supports query/insert/update/delete.
-* :class:`MockToolRegistry` exposes each PD tool as an Anthropic tool schema plus a
-  Python handler. Handlers are *deterministic-first*: tools bound to an entity
+* :class:`MockToolRegistry` builds each tool's schema (from the input global catalog) into
+  a lookup *table* and dispatches by name. The agent is offered a SINGLE ``tool_call``
+  function (see ``TOOL_CALL_NAME``) whose ``tool_name``/``arguments`` select an entry in
+  that table — the per-tool schemas live in the ``tool_call`` description and drive the
+  manual sandbox. Handlers are *deterministic-first*: tools bound to an entity
   (``operation`` + ``entity``) read/write the store as real CRUD; unbound tools return
   a deterministic templated response that echoes their inputs. Tools named in the
   scenario's ``injected_failures`` instead return an error / empty result, which is
@@ -22,6 +25,34 @@ from typing import Any
 from sim_harness.pd_map_import import infer_operation
 from sim_harness.schema import InjectedFailure, ProcessDefinition, Scenario, Tool
 
+#: The single function the agent is offered. Every tool is invoked through it: the model
+#: emits ``tool_call`` with ``tool_name`` (an entry in the schema table) and ``arguments``.
+TOOL_CALL_NAME = "tool_call"
+
+
+
+def _render_tool_table(schemas: list[dict[str, Any]]) -> str:
+    """Render the per-tool schema table as compact text for the ``tool_call`` description.
+
+    One block per tool: its name, description, and each parameter (name: type, marked
+    required). This is how the agent learns what it can call and with which arguments when
+    it only sees the single ``tool_call`` function.
+    """
+    blocks: list[str] = []
+    for s in schemas:
+        schema = s.get("input_schema") or {}
+        props = schema.get("properties") or {}
+        required = set(schema.get("required") or [])
+        if props:
+            params = "\n".join(
+                f"    - {p}: {(spec or {}).get('type', 'string')}"
+                f"{' (required)' if p in required else ''}"
+                for p, spec in props.items()
+            )
+        else:
+            params = "    (no parameters)"
+        blocks.append(f"- {s['name']}: {s.get('description', '')}\n{params}")
+    return "\n".join(blocks)
 
 
 def _records_match(record: dict[str, Any], where: dict[str, Any]) -> bool:
@@ -85,12 +116,12 @@ def merge_initial_states(
 ) -> dict[str, list[dict[str, Any]]]:
     """Union every scenario's ``initial_state`` into one seed dict, per entity.
 
-    Bundled-catalog entities now carry baked ``sample_records`` (see
-    :mod:`sim_harness.catalog_fixtures`), so the plain-PD manual sandbox is already populated
-    for those. This still matters for entities that have NO baked seed but do appear in a
-    scenario's ``initial_state`` — merging all scenarios' seeds gives the manual user a
-    populated world to call read/update tools against for those too. Identical records (same
-    dict) are de-duplicated so overlapping scenarios don't stack copies.
+    Imported entities carry no seed rows (the catalog defines field schemas, not data), so the
+    only seed data in the system is a scenario's ``initial_state``. The manual sandbox's
+    plain-PD ("no scenario") environment would otherwise be empty — every read tool returning
+    "no record". Merging all scenarios' seeds gives the manual user a populated world to call
+    read/update tools against. Identical records (same dict) are de-duplicated so overlapping
+    scenarios don't stack copies.
     """
     merged: dict[str, list[dict[str, Any]]] = {}
     for sc in scenarios:
@@ -237,7 +268,6 @@ class MockToolRegistry:
         store: EntityStore,
         scenario: Scenario | None = None,
         restrict_to_defined_tools: bool = False,
-        use_catalog_fixtures: bool = True,
     ):
         # Lazy import breaks the mock_env <-> control_tools cycle (that module imports
         # ToolOutcome / _infer_operation / _compare from here).
@@ -249,14 +279,6 @@ class MockToolRegistry:
         # A list (not a dict keyed by tool) so one tool can carry several faults with
         # different ``when_args`` — succeed for some inputs, fail for others.
         self._failures: list[InjectedFailure] = list(scenario.injected_failures) if scenario else []
-        # Baked-in bespoke handlers for the bundled-catalog tools whose behavior the generic
-        # mock can't express (no entity, or date-range / free-text params). Lazily imported
-        # (catalog_fixtures must not import this module) and bound only for tools this PD
-        # defines; disable with use_catalog_fixtures=False to fall back to generic dispatch.
-        self._fixture_handlers: dict[str, Any] = {}
-        if use_catalog_fixtures:
-            from sim_harness.catalog_fixtures import TOOL_HANDLERS
-            self._fixture_handlers = {n: h for n, h in TOOL_HANDLERS.items() if n in self._tools}
         # When restricted, the agent is offered ONLY the process's own (file-defined) tools;
         # the built-in control tools are neither advertised nor reserved.
         self._restrict = restrict_to_defined_tools
@@ -268,7 +290,15 @@ class MockToolRegistry:
 
     # ----- Anthropic schemas ----------------------------------------------
 
-    def anthropic_tools(self) -> list[dict[str, Any]]:
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        """The per-tool schema *table*: one entry per callable tool, each with its own
+        name / description / input_schema, sourced from the input catalog (+ built-in
+        control tools when not restricted).
+
+        This is the table the ``tool_call`` wrapper dispatches through and that the manual
+        sandbox renders input forms from. It is NOT what the agent is offered directly —
+        see :meth:`anthropic_tools`.
+        """
         # PD tools that collide with a reserved built-in name are shadowed (none reserved
         # in restricted mode).
         pd_tools = [self._tool_schema(t) for t in self._pd.tools if t.name not in self._reserved]
@@ -276,6 +306,57 @@ class MockToolRegistry:
             return pd_tools
         # Built-in control tools first; then the process's own tools.
         return self._control.schemas() + pd_tools
+
+    def anthropic_tools(self) -> list[dict[str, Any]]:
+        """The tools offered to the agent: a SINGLE ``tool_call`` function.
+
+        Every tool is invoked through it. The available tools and their parameter schemas
+        (the :meth:`tool_schemas` table) are embedded in the ``tool_call`` description and
+        constrained by an enum on ``tool_name``, so the model still knows exactly what it
+        can call and with which arguments.
+        """
+        return [self._tool_call_schema()]
+
+    def _tool_call_schema(self) -> dict[str, Any]:
+        table = self.tool_schemas()
+        names = [s["name"] for s in table]
+        return {
+            "name": TOOL_CALL_NAME,
+            "description": (
+                "The single entry point for every tool. To use a tool, call `tool_call` "
+                "with `tool_name` set to the tool's exact name and `arguments` set to an "
+                "object of that tool's parameters. The available tools and their parameters "
+                "are:\n\n" + _render_tool_table(table)
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "tool_name": {
+                        "type": "string",
+                        "enum": names,
+                        "description": "Exact name of the tool to invoke (one of the listed tools).",
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "Arguments for the named tool, matching its parameter schema.",
+                    },
+                },
+                "required": ["tool_name", "arguments"],
+            },
+        }
+
+    def unwrap_call(self, name: str, tool_input: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """Resolve a raw tool_use ``(name, input)`` to the real ``(tool_name, arguments)``.
+
+        A ``tool_call`` envelope is unwrapped to its inner ``tool_name`` / ``arguments``;
+        anything else (e.g. a direct call in an offline test) is returned unchanged. The
+        returned arguments are always a dict.
+        """
+        if name != TOOL_CALL_NAME:
+            return name, (tool_input if isinstance(tool_input, dict) else {})
+        inner = tool_input.get("tool_name") or ""
+        args = tool_input.get("arguments")
+        return inner, (args if isinstance(args, dict) else {})
 
     def _tool_schema(self, tool: Tool) -> dict[str, Any]:
         properties: dict[str, Any] = {}
@@ -322,8 +403,6 @@ class MockToolRegistry:
                     parts.append(f"forced to {verb}{cond}: {f.message}")
                 note = "; ".join(parts)
             behavior = self._pd_tool_behavior(t)
-            if t.name in self._fixture_handlers:
-                behavior = f"{behavior} · fixture-backed (baked output)"
             out.append(ToolDescriptor(
                 name=t.name, category="Process tool",
                 behavior=behavior, entity=t.entity, failure=note))
@@ -365,6 +444,11 @@ class MockToolRegistry:
         return max(matches, key=lambda f: len(f.when_args), default=None)
 
     def dispatch(self, name: str, tool_input: dict[str, Any]) -> ToolOutcome:
+        # Defensive: a caller that forwards the raw ``tool_call`` envelope (rather than the
+        # unwrapped inner tool) still dispatches correctly. unwrap_call is idempotent for
+        # real tool names, so direct callers (manual sandbox, tests) are unaffected.
+        if name == TOOL_CALL_NAME:
+            name, tool_input = self.unwrap_call(name, tool_input)
         # Built-in control tools are always reliable (no injected faults) and take
         # precedence over any same-named PD tool.
         if name in self._control_names:
@@ -379,12 +463,6 @@ class MockToolRegistry:
             if failure.mode == "error":
                 return ToolOutcome({"error": failure.message}, is_error=True)
             return ToolOutcome({"result": [], "note": failure.message})  # empty
-
-        # Baked-in fixture handler (checked AFTER injected failures, so faults still win).
-        handler = self._fixture_handlers.get(name)
-        if handler is not None:
-            content, is_error = handler(tool_input, self._store)
-            return ToolOutcome(content, is_error=is_error)
 
         # Entity-bound tools run real CRUD against the store; everything else returns a
         # deterministic response shaped by the tool's declared output fields.

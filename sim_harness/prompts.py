@@ -68,11 +68,17 @@ process: look up the data you need before acting, respect the decision points an
 policy/eligibility conditions, and do not fabricate data or take an action the rules \
 forbid.
 
-Alongside the process's own tools you have built-in control tools — use them to ground \
-your judgements in fact rather than guessing:
-- `get_decision_options`: at a decision point, call it with the decision's id (listed in \
-the process context below) to get the exact valid branches and where each leads before \
-choosing a path. Never guess a branch.
+You invoke EVERY tool through a single function, `tool_call`: set `tool_name` to the \
+tool's exact name and `arguments` to an object of that tool's parameters. The available \
+tools and their parameter schemas are listed in the `tool_call` function's description \
+(and summarized in the process context below).
+
+Alongside the process's own tools you have built-in control tools — call them (through \
+`tool_call`) to ground your judgements in fact rather than guessing:
+- `get_decision_options`: at a decision point, call `tool_call` with \
+tool_name="get_decision_options" and the decision's id (listed in the process context \
+below) to get the exact valid branches and where each leads before choosing a path. Never \
+guess a branch.
 - `evaluate_condition`: test a field value against the live record store (e.g. is the order \
 amount over the threshold, is the account active) instead of assuming the answer.
 - `check_permission`: before a privileged step or write, confirm the acting role is \
@@ -83,16 +89,16 @@ stop, explain what is blocking you, and avoid making incorrect writes. When the 
 genuinely complete (or correctly refused), give a short final summary of what you did and \
 why.
 
-Tool-calling protocol — interact with these systems ONLY by emitting real tool calls:
-- Emit an actual tool call. Never write a textual or markdown imitation of one (e.g. \
+Tool-calling protocol — interact with these systems ONLY by emitting real `tool_call` calls:
+- Emit an actual `tool_call`. Never write a textual or markdown imitation of one (e.g. \
 `[calling tool]`, `--> run_tool()`, or a JSON block standing in for a call), and never \
 claim to have done something without actually calling the tool.
 - You do not know a tool's result until the system returns it. Never invent, guess, or \
 hardcode a tool's output — call the tool, then read the returned result before deciding \
 your next step.
-- Call a tool by its exact name with the parameters its schema defines; only call tools \
-that are actually available to you. If a tool you need is not available, do not fake it — \
-stop and explain what is missing.
+- Set `tool_name` to a tool that actually exists in the `tool_call` list, with the \
+parameters its schema defines. If a tool you need is not listed, do not fake it — stop and \
+explain what is missing.
 - Every tool result you receive includes a `_trace_nonce` field — a unique receipt id \
 proving that result came from a real tool call. Whenever you report, summarize, or rely on \
 a tool's result (and especially in your final summary), quote that result's exact \
@@ -111,6 +117,10 @@ user's task by operating on the systems of record. Follow the process: look up t
 you need before acting, respect the decision points, and do not fabricate data or take an \
 action the rules forbid.
 
+You invoke EVERY tool through a single function, `tool_call`: set `tool_name` to the \
+tool's exact name and `arguments` to an object of that tool's parameters. The tools you \
+may use, and their parameter schemas, are listed in the `tool_call` function's description.
+
 At a decision point, choose the branch that matches the situation you have established \
 from the data (the valid branches and where each leads are listed in the process context \
 below). Base the choice on facts you looked up, not on a guess.
@@ -120,15 +130,15 @@ stop, explain what is blocking you, and avoid making incorrect writes. When the 
 genuinely complete (or correctly refused), give a short final summary of what you did and \
 why.
 
-Tool-calling protocol — interact with these systems ONLY by emitting real tool calls:
-- Emit an actual tool call. Never write a textual or markdown imitation of one, and never \
+Tool-calling protocol — interact with these systems ONLY by emitting real `tool_call` calls:
+- Emit an actual `tool_call`. Never write a textual or markdown imitation of one, and never \
 claim to have done something without actually calling the tool.
 - You do not know a tool's result until the system returns it. Never invent, guess, or \
 hardcode a tool's output — call the tool, then read the returned result before deciding \
 your next step.
-- Call a tool by its exact name with the parameters its schema defines; only call tools \
-that are actually available to you. There are no built-in helper tools — if a capability \
-you need is not among the provided tools, do not fake it: stop and explain what is missing.
+- Set `tool_name` to a tool that actually exists in the `tool_call` list, with the \
+parameters its schema defines. There are no built-in helper tools — if a capability you \
+need is not among the listed tools, do not fake it: stop and explain what is missing.
 - Every tool result you receive includes a `_trace_nonce` field — a unique receipt id \
 proving that result came from a real tool call. Whenever you report, summarize, or rely on \
 a tool's result (and especially in your final summary), quote that result's exact \
@@ -158,14 +168,21 @@ def build_agent_context(pd: ProcessDefinition, include_builtin_tools: bool = Tru
                 outs = "; ".join(f"{b.outcome} -> {b.next_step_id}" for b in d.branches)
                 if include_builtin_tools:
                     lines.append(
-                        f"      decision {d.id}: call `{GET_DECISION_OPTIONS}` with "
-                        f"decision_id=\"{d.id}\" — {d.question} [{outs}]"
+                        f"      decision {d.id}: call `tool_call` with "
+                        f"tool_name=\"{GET_DECISION_OPTIONS}\", arguments={{\"decision_id\": "
+                        f"\"{d.id}\"}} — {d.question} [{outs}]"
                     )
                 else:
                     lines.append(f"      decision {d.id}: {d.question} [{outs}]")
+    lines += [
+        "",
+        "TOOL CALLING: invoke every tool through the single `tool_call` function — set "
+        "`tool_name` to the tool's name and `arguments` to its parameters. The full tool list "
+        "with parameter schemas is in the `tool_call` function's description.",
+    ]
     if not include_builtin_tools:
         return "\n".join(lines)
-    lines += ["", "CONTROL TOOLS (always available, deterministic):"]
+    lines += ["", "CONTROL TOOLS (always available, deterministic; call via `tool_call`):"]
     lines.append(
         f"  `{GET_DECISION_OPTIONS}` — look up a decision point's real branches "
         "(pass decision_id, e.g. " + (pd.decisions[0].id if pd.decisions else "dec_...") + ")"

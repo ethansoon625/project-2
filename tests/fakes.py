@@ -49,5 +49,13 @@ def tool_response(name: str, tool_input: dict, *, id: str = "tu_1", text: str = 
     return Response(content, stop_reason="tool_use")
 
 
+def wrapped_tool_response(name: str, tool_input: dict, *, id: str = "tu_1", text: str = "") -> Response:
+    """A `tool_call`-wrapped tool_use, as the agent now emits every tool call.
+
+    The real tool name/args are nested under the single `tool_call` function's
+    tool_name/arguments — exactly what MockToolRegistry.unwrap_call resolves."""
+    return tool_response("tool_call", {"tool_name": name, "arguments": tool_input}, id=id, text=text)
+
+
 def text_response(text: str) -> Response:
     return Response([Block("text", text=text)], stop_reason="end_turn")

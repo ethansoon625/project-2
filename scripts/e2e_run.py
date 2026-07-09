@@ -3,19 +3,20 @@
 Runs the full pipeline without Streamlit and prints a readable summary:
   import_pd_files -> build_scenarios -> run_scenario (per scenario) -> evaluate -> readiness
 
-A workflow is supplied ONLY as JSON files — a process_definition.json (optionally with an
-all_map.json); tools/entities come from the bundled global_catalog.json.
+A workflow is supplied ONLY as JSON files — a process_definition.json plus a global_catalog.json
+that defines its tools/entities (required, not bundled), optionally with an all_map.json.
 
 Usage:
-  python scripts/e2e_run.py [process_definition.json [all_map.json ...]]
+  python scripts/e2e_run.py <process_definition.json> <global_catalog.json> [all_map.json ...]
 
-With no arguments it falls back to the bundled global_catalog.json alone (tools + entities,
-no workflow graph). Reads ANTHROPIC_API_KEY from the environment or a local .env file.
+With no arguments it falls back to examples/global_catalog.json alone (tools + entities, no
+workflow graph). Reads ANTHROPIC_API_KEY from the environment or a local .env file.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 from dotenv import load_dotenv
@@ -24,10 +25,14 @@ from sim_harness import llm
 from sim_harness.agent_runner import run_scenario
 from sim_harness.config import get_settings
 from sim_harness.evaluator import evaluate
-from sim_harness.pd_map_import import import_global_catalog, import_pd_files, load_bundled_catalog
+from sim_harness.pd_map_import import import_global_catalog, import_pd_files
 from sim_harness.readiness import DIMENSION_WEIGHTS, build_readiness
 from sim_harness.scenario_builder import build_scenarios
 from sim_harness.schema import EvalResult
+
+_EXAMPLE_CATALOG = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "global_catalog.json"
+)
 
 
 def main() -> int:
@@ -44,8 +49,8 @@ def main() -> int:
         datas = [json.loads(open(p, encoding="utf-8").read()) for p in paths]
         pd = import_pd_files(datas)
     else:
-        print("No files given — using the bundled global_catalog.json (tools + entities only).")
-        pd = import_global_catalog(load_bundled_catalog())
+        print(f"No files given — using {_EXAMPLE_CATALOG} alone (tools + entities only).")
+        pd = import_global_catalog(json.loads(open(_EXAMPLE_CATALOG, encoding="utf-8").read()))
     print(f"Process: {pd.name}  (domain: {pd.domain})")
     print(f"  steps={len(pd.steps)} decisions={len(pd.decisions)} tools={len(pd.tools)} "
           f"entities={len(pd.entities)} skills={len(pd.skills)}")

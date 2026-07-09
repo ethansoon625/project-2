@@ -226,6 +226,7 @@ def _score_failure_handling(
                 tool_description="Emit the failure-handling score and rationale.",
                 max_tokens=1000,
                 max_retries=1,
+                temperature=get_settings().temperature,
             )
             return DimensionScore(score=verdict.score, rationale=verdict.rationale, details={"judge": "llm"})
         except Exception as exc:  # fall back rather than fail the whole evaluation

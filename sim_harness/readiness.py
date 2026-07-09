@@ -195,10 +195,14 @@ def _llm_narrative(pd, overall, scenario_reports, strengths, gaps, missing, unme
     if missing:
         lines.append("Missing tool calls / data:\n" + "\n".join(f"  - {m}" for m in missing))
 
-    response = client.messages.create(
+    create_kwargs = dict(
         model=model or get_settings().judge_model,
         max_tokens=600,
         system=llm.cached_system(NARRATIVE_SYSTEM_PROMPT),
         messages=[{"role": "user", "content": "Simulation results:\n\n" + "\n".join(lines)}],
     )
+    # Omit temperature unless configured — current models reject the deprecated param.
+    if get_settings().temperature is not None:
+        create_kwargs["temperature"] = get_settings().temperature
+    response = client.messages.create(**create_kwargs)
     return llm.text_of(response) or _deterministic_summary(pd, overall, scenario_reports, strengths, gaps)

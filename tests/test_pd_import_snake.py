@@ -174,9 +174,7 @@ def _pd():
 
 def test_import_files_builds_from_definition_and_map():
     """The file-import API builds the full workflow PD from a process_definition (+ map),
-    pulling tools/entities from the catalog — no uploaded global_catalog required."""
-    # The catalog is normally bundled; pass the test catalog explicitly so the assertion
-    # doesn't depend on the package's shipped global_catalog.json.
+    pulling tools/entities from the catalog passed explicitly."""
     pd = import_pd_files([DEFINITION, MAP], catalog=CATALOG)
     assert pd.name == "Test Process"
     assert {s.id for s in pd.steps} == {"step_wf_start", "step_wf_lookup", "step_wf_decide", "step_wf_end"}
@@ -186,8 +184,8 @@ def test_import_files_builds_from_definition_and_map():
     assert "Mined:" in lookup.description
 
 
-def test_import_files_uploaded_catalog_overrides_bundled():
-    """A global_catalog uploaded alongside the definition is used in place of the bundled one."""
+def test_import_files_uploaded_catalog_defines_tools():
+    """The global_catalog uploaded alongside the definition is the tool source (not bundled)."""
     pd = import_pd_files([DEFINITION, MAP, CATALOG])
     assert {t.name for t in pd.tools} == {"AuthenticateUser", "SearchMerchant", "ManageSupportTicket"}
 
@@ -204,17 +202,11 @@ def test_import_files_requires_a_definition_or_catalog():
         import_pd_files([MAP])  # a map alone can't generate a process
 
 
-def test_import_files_failure_path_does_not_read_bundled_catalog(monkeypatch):
-    """The 'nothing to simulate' error must surface intact — the bundled catalog is NOT read
-    in the failure path, so a missing/malformed bundle can't shadow the real message."""
-    import sim_harness.pd_map_import as mod
-
-    def _boom():
-        raise AssertionError("load_bundled_catalog must not run when there's no definition")
-
-    monkeypatch.setattr(mod, "load_bundled_catalog", _boom)
-    with pytest.raises(ValueError, match="Nothing to simulate"):
-        mod.import_pd_files([MAP])
+def test_import_files_definition_without_catalog_raises():
+    """A definition with no catalog (uploaded or explicit) raises — the tool set is required
+    session input, no longer bundled with the harness."""
+    with pytest.raises(ValueError, match="global_catalog"):
+        import_pd_files([DEFINITION, MAP])
 
 
 def test_builds_valid_pd_from_three_files():
@@ -298,16 +290,40 @@ def test_restrict_offers_only_file_defined_tools():
     defined = {t.name for t in pd.tools}
 
     restricted = MockToolRegistry(pd, EntityStore(pd), restrict_to_defined_tools=True)
-    offered = {t["name"] for t in restricted.anthropic_tools()}
+    offered = {t["name"] for t in restricted.tool_schemas()}
     assert offered == defined  # no get_decision_options / evaluate_condition / check_permission
     for builtin in ("get_decision_options", "evaluate_condition", "check_permission"):
         assert builtin not in offered
 
     # Default (unrestricted) still injects the built-in control tools.
     unrestricted = MockToolRegistry(pd, EntityStore(pd))
-    offered_all = {t["name"] for t in unrestricted.anthropic_tools()}
+    offered_all = {t["name"] for t in unrestricted.tool_schemas()}
     assert defined < offered_all
     assert {"get_decision_options", "evaluate_condition", "check_permission"} <= offered_all
+
+
+def test_agent_is_offered_a_single_tool_call_function():
+    """The agent sees ONE `tool_call` function; the real tools live in its enum + the
+    schema table, and `unwrap_call` resolves a wrapped call to (tool_name, arguments)."""
+    from sim_harness.mock_env import TOOL_CALL_NAME, EntityStore, MockToolRegistry
+
+    pd = _pd()
+    reg = MockToolRegistry(pd, EntityStore(pd))
+
+    offered = reg.anthropic_tools()
+    assert [t["name"] for t in offered] == [TOOL_CALL_NAME]  # exactly one function offered
+    enum = offered[0]["input_schema"]["properties"]["tool_name"]["enum"]
+    assert set(enum) == {t["name"] for t in reg.tool_schemas()}  # enum == the table's names
+    assert "SearchMerchant" in enum and "get_decision_options" in enum
+
+    # A wrapped call unwraps to the inner tool + args, and dispatch runs the real tool.
+    name, args = reg.unwrap_call(
+        TOOL_CALL_NAME, {"tool_name": "SearchMerchant", "arguments": {"merchant_id": "M-1"}}
+    )
+    assert name == "SearchMerchant" and args == {"merchant_id": "M-1"}
+    # Dispatch also tolerates the raw envelope directly (defensive unwrap).
+    out = reg.dispatch(TOOL_CALL_NAME, {"tool_name": "SearchMerchant", "arguments": {"merchant_id": "M-1"}})
+    assert out.is_error is False
 
 
 def test_upsert_tool_opens_then_updates_without_error():
@@ -406,7 +422,7 @@ def test_works_without_catalog():
 
 def test_catalog_to_pd_builds_tools_and_entities_without_a_definition():
     """A global_catalog alone yields a PD with all its tools + entities and no steps —
-    enough to drive a tool-use loop or the app's bundled-catalog path."""
+    enough to drive a tool-use loop or the app's catalog-only preview path."""
     from sim_harness.mock_env import EntityStore, MockToolRegistry
     from sim_harness.pd_map_import import catalog_to_pd
 
@@ -417,5 +433,5 @@ def test_catalog_to_pd_builds_tools_and_entities_without_a_definition():
     assert pd.steps == []  # no workflow graph comes from a catalog alone
 
     # The PD drives a working registry: catalog tools + the built-in control tools.
-    offered = {t["name"] for t in MockToolRegistry(pd, EntityStore(pd)).anthropic_tools()}
+    offered = {t["name"] for t in MockToolRegistry(pd, EntityStore(pd)).tool_schemas()}
     assert {"SearchMerchant", "get_decision_options", "check_permission"} <= offered

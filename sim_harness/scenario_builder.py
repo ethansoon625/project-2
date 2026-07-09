@@ -58,6 +58,7 @@ def build_scenarios(
         tool_description="Emit the happy-path and exception-path simulation scenarios.",
         max_tokens=8000,
         max_retries=settings.pd_max_retries,
+        temperature=settings.temperature,
     )
     return [_reconcile(pd, s, restrict_to_defined_tools) for s in result.scenarios]
 
