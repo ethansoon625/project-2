@@ -280,7 +280,17 @@ class InjectedFailure(_Base):
 
     tool: str
     mode: Literal["error", "empty"] = "error"
-    message: str = "Injected failure: the system is unavailable."
+    message: str = "The service is temporarily unavailable. Please try again later."
+    code: str = Field(
+        default="service_unavailable",
+        description="Machine-readable error code returned to the agent (e.g. not_found, "
+        "service_unavailable, forbidden). Used only when mode is 'error'.",
+    )
+    status: int = Field(
+        default=503,
+        description="HTTP-like status code returned to the agent. Used only when mode is "
+        "'error'.",
+    )
     when_args: dict[str, Any] = Field(
         default_factory=dict,
         description="Fire only when the tool input contains every key/value here (loose "

@@ -29,17 +29,22 @@ from sim_harness.mock_env import (
     BACKING_CONTROL,
     BACKING_CRUD,
     BACKING_TEMPLATED,
+    CATEGORY_VALIDATION,
     OUTPUT_DEVIATES,
     OUTPUT_MATCH,
     OUTPUT_PARTIAL,
     OUTPUT_UNDECLARED,
     EntityStore,
     MockToolRegistry,
+    _auth_kind,
     classify_output_backing,
+    classify_tool_category,
+    correct_credentials,
     match_declared_output,
     merge_initial_states,
 )
 from sim_harness.pd_map_import import import_pd_files
+from sim_harness.store_cache import save_store_state
 from sim_harness.readiness import DIMENSION_WEIGHTS, build_readiness
 from sim_harness.scenario_builder import build_scenarios
 from sim_harness.schema import (
@@ -55,6 +60,8 @@ from tool_tracing import (
     SILENT,
     VERIFIED,
     reconcile_summary,
+    record_dispatch,
+    reset_log,
     step_call_statuses,
 )
 
@@ -62,6 +69,11 @@ load_dotenv()
 st.set_page_config(page_title="Agent Simulation Harness", layout="wide")
 
 settings = get_settings()
+
+# Where manually-saved store snapshots are written (see the manual sandbox "Save store state").
+# Overridable via SIM_HARNESS_CACHE_DIR; defaults to a `cache/` folder beside app.py.
+CACHE_DIR = os.environ.get("SIM_HARNESS_CACHE_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "cache")
 SS = st.session_state
 for key in ("input_text", "input_file_id", "pd", "scenarios", "runs", "evals", "readiness",
             "run_traces_html", "run_trace_details",
@@ -192,6 +204,24 @@ def _step_action(step) -> str:
     return ""
 
 
+def _tool_disclosure_html(tool, label_html: str, h, F: str, *, base_style: str) -> str:
+    """A tool name that expands to its Entity/Operation on click (native ``<details>``).
+
+    Streamlit strips JavaScript from injected HTML, so the click affordance is the
+    sanitizer-safe ``<details>``/``<summary>`` disclosure — no JS. Falls back to a plain
+    static chip when the ``Tool`` object isn't resolvable (``tool is None``).
+    """
+    if tool is None:
+        return f'<span style="{base_style}">{label_html}</span>'
+    ent = h(tool.entity or "—")
+    op = h(tool.operation or "—")
+    detail = (f'<div style="font-size:11px;color:#555;margin-top:4px;{F}">'
+              f'Entity: <strong>{ent}</strong> &middot; Operation: <strong>{op}</strong></div>')
+    return (f'<details style="display:inline-block;vertical-align:top;{base_style}">'
+            f'<summary style="cursor:pointer;list-style-position:inside">{label_html}</summary>'
+            f'{detail}</details>')
+
+
 def _swimlane_html(pd) -> str:
     """Render the process as a vertical 3-lane swimlane (Agent / Tools / Human)."""
 
@@ -221,10 +251,12 @@ def _swimlane_html(pd) -> str:
                 f'<strong>Decision:</strong> {h(d.question)}<br>'
                 f'<span style="color:#888">{branches_h}</span></div>')
 
+    tool_by_name = {t.name: t for t in pd.tools}
+    CHIP = ("background:#fffce0;border:1px solid #c9a02c;border-radius:5px;"
+            "padding:4px 9px;margin:3px 2px;font-size:12px;font-family:monospace")
+
     def tool_chip(name):
-        return (f'<span style="display:inline-block;background:#fffce0;border:1px solid #c9a02c;'
-                f'border-radius:5px;padding:4px 9px;margin:3px 2px;font-size:12px;'
-                f'font-family:monospace">{h(name)}</span>')
+        return _tool_disclosure_html(tool_by_name.get(name), h(name), h, F, base_style=CHIP)
 
     def hdr(label, bg):
         return (f'<th style="background:{bg};font-weight:700;font-size:13px;text-align:center;'
@@ -411,8 +443,8 @@ def _verify_rollup_html(counts: dict) -> str:
             f'font-weight:{weight};color:{style["color"]};{F}">'
             f'&#9679; {style["label"]}: {n}</span>'
         )
-    note = ("Tool verification (nonce-decisive): each call is cross-checked across what the "
-            "model emitted, what really executed, and what the agent claimed.")
+    note = ("Tool verification: each call the model emitted is cross-checked against what "
+            "really executed (matched by tool name and arguments).")
     return (f'<div style="margin:0 0 8px;{F}">'
             f'<div style="font-size:11px;color:#888;margin-bottom:3px">{note}</div>'
             + "".join(chips) + "</div>")
@@ -421,9 +453,10 @@ def _verify_rollup_html(counts: dict) -> str:
 def _trace_swimlane_html(sc_label: str, trace, pd=None) -> str:
     """Render an execution trace as a 3-column swimlane: Agent | Tool called | Result.
 
-    Each tool row carries three badges: a nonce-decisive *verification* verdict (VERIFIED /
-    SILENT / ORCHESTRATION_MISS / HALLUCINATED, from :mod:`tool_tracing`) proving the call
-    really executed; and — when ``pd`` is supplied — a *backing* verdict (Store-backed /
+    Each tool row carries three badges: a *verification* verdict (VERIFIED /
+    ORCHESTRATION_MISS, from :mod:`tool_tracing`, by matching emitted calls to recorded
+    executions) proving the call really executed; and — when ``pd`` is supplied — a *backing*
+    verdict (Store-backed /
     Templated / Built-in) saying how the mock produced the result, plus an *output-conformance*
     verdict (Expected / Partial / Off-schema / No declared output) saying whether the result
     matched the shape the tool declares in ``returns_fields``. A per-run rollup of the
@@ -437,7 +470,7 @@ def _trace_swimlane_html(sc_label: str, trace, pd=None) -> str:
 
     F = "font-family:'Open Sans',system-ui,sans-serif;"
 
-    # Per-call verification: nonce-decisive reconciliation of emitted vs executed vs claimed.
+    # Per-call verification: reconciliation of emitted vs executed calls (by name + args).
     # `statuses` is one entry per emitted tool call, in dispatch order — aligned 1:1 with the
     # trace's tool_call events, so we can badge each tool row as we walk them.
     statuses = step_call_statuses(
@@ -492,9 +525,13 @@ def _trace_swimlane_html(sc_label: str, trace, pd=None) -> str:
     def tool_card(ev):
         if not ev:
             return ""
+        name_html = f'<strong style="font-size:12px">{h(ev.tool_name)}</strong>'
+        name_html = _tool_disclosure_html(
+            tool_by_name.get(ev.tool_name), name_html, h, F, base_style=""
+        )
         return (f'<div style="background:#fff8ee;border-left:3px solid #c07800;border-radius:5px;'
                 f'padding:8px 11px;font-size:12px;{F}">'
-                f'<strong style="font-size:12px">{h(ev.tool_name)}</strong><br>'
+                f'{name_html}<br>'
                 f'<span style="color:#888;font-size:11px">{h(_humanize_args(ev.tool_input))}</span></div>')
 
     def result_card(ev):
@@ -511,7 +548,8 @@ def _trace_swimlane_html(sc_label: str, trace, pd=None) -> str:
     def status_badge(status: str, nonce: str | None) -> str:
         """A small colored chip stating the per-call verification verdict."""
         style = _VERIFY_STATUS_STYLE[status]
-        title = (f"decisive nonce {nonce}" if nonce else "no nonce — no execution proof")
+        title = ("matched a recorded execution" if nonce
+                 else "no matching execution recorded")
         return (f'<span title="{title}" style="display:inline-block;font-weight:700;'
                 f'font-size:9px;text-transform:uppercase;letter-spacing:0.5px;border-radius:4px;'
                 f'padding:2px 6px;margin-bottom:6px;color:{style["color"]};'
@@ -670,6 +708,28 @@ def _render_tools(pd) -> None:
         if t.entity:
             binding = f" · {t.operation or 'acts'} on {t.entity}"
         with st.expander(f"{t.name}{binding}"):
+            # Denote how the mock will handle this tool: its entity, operation, and category.
+            category = classify_tool_category(t)
+            st.markdown(
+                f"**Category:** {category}  ·  **Entity:** {t.entity or '—'}  ·  "
+                f"**Operation:** {t.operation or '—'}"
+            )
+            st.caption({
+                "Data-matching": "Store-backed: matches your input against the entity store "
+                                 "and returns real records.",
+                "Validation": "Checks a secret input (e.g. password/otp) against the run's "
+                              "generated value; wrong input fails.",
+                "Templated": "No backend: returns a synthesized success shaped from its output "
+                             "fields (input is not matched against anything).",
+            }[category])
+            # A validation tool has ONE correct credential set — show it so callers know what
+            # authenticates (the same values the workflow reveals and the manual form pre-fills).
+            if category == CATEGORY_VALIDATION:
+                auth = {c: v for c, v in correct_credentials().items()
+                        if any(_auth_kind(p.name) == c for p in t.parameters)}
+                if auth:
+                    st.markdown("**Correct credentials:** "
+                                + ", ".join(f"`{k}` = `{v}`" for k, v in auth.items()))
             if t.description:
                 st.write(t.description)
 
@@ -771,6 +831,14 @@ def _render_scenario_detail(pd, sc) -> None:
     if sc.initial_state:
         seed = ", ".join(f"{len(recs)} {name} record(s)" for name, recs in sc.initial_state.items())
         st.markdown(f"**Seed data.** {seed}.")
+    # When the process authenticates, surface the ONE correct credential set: the happy path
+    # authenticates with it; an exception path testing a bad login is read against it. Same
+    # values the workflow reveals and the manual form pre-fills.
+    if any(classify_tool_category(t) == CATEGORY_VALIDATION for t in pd.tools):
+        cred_str = ", ".join(f"`{k}` = `{v}`" for k, v in correct_credentials().items())
+        note = ("happy path authenticates with these"
+                if sc.type == "happy_path" else "the one correct login, for reference")
+        st.markdown(f"**Correct credentials** ({note}). {cred_str}")
 
 
 # Display order + color + one-line blurb for each tool category in the env preview.
@@ -848,11 +916,6 @@ key_ok = settings.llm_available()
 with st.sidebar:
     st.header("Run settings")
     n_exceptions = st.slider("Exception scenarios", 0, 4, settings.default_exception_scenarios)
-    restrict_tools = st.checkbox(
-        "Only file-defined tools", value=True,
-        help="The agent may call ONLY the tools defined in the uploaded files. The built-in "
-             "control helpers (get_decision_options, evaluate_condition, check_permission) are "
-             "withheld. Turn off to give the agent those built-ins too.")
     use_llm_judge = st.checkbox("LLM judge and narrative", value=True)
     inject_demo_fail = st.checkbox("Add a failing demo assertion (debug)", value=False,
                                    help="Appends one deliberately-wrong tool-call assertion to "
@@ -912,10 +975,7 @@ if uploaded and _file_id != SS.input_file_id:
 
 
 def _build_scenarios_step(pd):
-    scenarios = build_scenarios(
-        pd, n_exceptions=n_exceptions, client=_client(),
-        restrict_to_defined_tools=restrict_tools,
-    )
+    scenarios = build_scenarios(pd, n_exceptions=n_exceptions, client=_client())
     if inject_demo_fail and scenarios:
         chk = _demo_fail_check(pd)
         if chk:
@@ -952,7 +1012,6 @@ def _run_all_step(pd, scenarios):
 
                 trace, store = run_scenario(
                     pd, sc, client=_client(), on_event=on_event,
-                    restrict_to_defined_tools=restrict_tools,
                 )
                 status.update(
                     label=f"{sc_label} — {len(trace.tool_calls())} tool call(s), "
@@ -1017,14 +1076,20 @@ def _run_entire_harness(pd):
 # reads return seeded data, writes mutate the in-memory store, injected faults fire.
 
 
-def _manual_tool_form(tool_schema: dict) -> tuple[dict | None, bool, str | None]:
+def _manual_tool_form(
+    tool_schema: dict, defaults: dict[str, str] | None = None
+) -> tuple[dict | None, bool, str | None]:
     """Render inputs for one tool schema inside a form.
+
+    ``defaults`` pre-fills text inputs by parameter name (used to seed a validation tool's
+    credential fields with the run's correct values, so the call authenticates by default).
 
     Returns ``(payload, submitted, error)``: ``payload`` is the coerced input dict (or None
     if not submitted / invalid), ``submitted`` whether the Call button was pressed, and
     ``error`` a validation message to show (blank optional fields are omitted, so an upsert
     with no key takes its create path just like a real agent call would).
     """
+    defaults = defaults or {}
     name = tool_schema["name"]
     schema = tool_schema.get("input_schema", {})
     props = schema.get("properties", {}) or {}
@@ -1046,7 +1111,8 @@ def _manual_tool_form(tool_schema: dict) -> tuple[dict | None, bool, str | None]
                     label, help=(help_ + "  (enter JSON)").strip(), key=wkey,
                     placeholder="{}" if ptype == "object" else "[]"))
             else:
-                raw[pname] = (ptype, st.text_input(label, help=help_, key=wkey))
+                raw[pname] = (ptype, st.text_input(
+                    label, value=defaults.get(pname, ""), help=help_, key=wkey))
         submitted = st.form_submit_button(f"Call {name}", type="primary")
     if not submitted:
         return None, False, None
@@ -1096,9 +1162,34 @@ def _new_manual_env(pd, scenario):
             for record in records:
                 store.insert(entity, record)
     SS.manual_store = store
-    SS.manual_reg = MockToolRegistry(
-        pd, store, scenario, restrict_to_defined_tools=restrict_tools)
+    SS.manual_reg = MockToolRegistry(pd, store, scenario)
     SS.manual_log = []
+    # Clear the module-global trace log so nonces minted for this env's manual calls are
+    # scoped to (and unique within) the visible call history — matching run_scenario, which
+    # also resets the log per run.
+    reset_log()
+
+
+def _simulation_call_log() -> list[dict]:
+    """The tool calls the agent made across all scenario runs, newest-first.
+
+    Pairs each ``tool_call`` trace event (its input) with the following ``tool_result`` (its
+    output + error flag). Shaped like the manual call log so :func:`save_store_state` can group
+    it by tool. Newest-first because ``save_store_state`` reverses to chronological order.
+    """
+    calls: list[dict] = []
+    for _sc, trace, _store in (SS.runs or []):
+        pending: dict | None = None
+        for ev in trace.events:
+            if ev.kind == "tool_call":
+                pending = {"tool": ev.tool_name, "input": ev.tool_input or {}}
+            elif ev.kind == "tool_result" and pending is not None:
+                pending["output"] = ev.tool_result
+                pending["is_error"] = bool(ev.is_error)
+                calls.append(pending)
+                pending = None
+    calls.reverse()  # save_store_state expects newest-first, then reverses to chronological
+    return calls
 
 
 def _manual_tool_sandbox(pd) -> None:
@@ -1122,17 +1213,18 @@ def _manual_tool_sandbox(pd) -> None:
         "sample rows), so read/update tools have records to hit — but injects no faults.")
     scenario = None if choice == options[0] else scns[options.index(choice) - 1]
 
-    # Rebuild (and reset the log) whenever the chosen scenario or the restrict-tools flag changes,
-    # so calls accumulate against one consistent store until the user switches or resets.
-    ident = (choice, restrict_tools)
+    # Rebuild (and reset the log) whenever the chosen scenario changes, so calls accumulate
+    # against one consistent store until the user switches or resets.
+    ident = (choice,)
     if SS.manual_ident != ident or SS.manual_reg is None:
         _new_manual_env(pd, scenario)
         SS.manual_ident = ident
 
-    reg, store = SS.manual_reg, SS.manual_store
-    # The per-tool schema table (not the single `tool_call` wrapper the agent sees): the
-    # manual sandbox renders one input form per tool and dispatches it by its real name.
-    schemas = {s["name"]: s for s in reg.tool_schemas()}
+    reg = SS.manual_reg
+    # Offer exactly the tools the agent sees — the catalog's own tools, each dispatched by its
+    # real name. Built-in control tools (get_decision_options, evaluate_condition,
+    # check_permission) are NOT part of the catalog, so they are not listed here.
+    schemas = {s["name"]: s for s in reg.anthropic_tools()}
     if not schemas:
         st.info("No tools available in this environment.")
         return
@@ -1140,27 +1232,82 @@ def _manual_tool_sandbox(pd) -> None:
     left, right = st.columns([1, 1])
     with left:
         tool_name = st.selectbox("Tool", list(schemas), key="manual_tool_name")
-        payload, submitted, err = _manual_tool_form(schemas[tool_name])
+        # Denote the selected tool's category / entity / operation right under the picker.
+        sel_tool = next((t for t in pd.tools if t.name == tool_name), None)
+        cred_defaults: dict[str, str] = {}
+        if sel_tool is not None:
+            category = classify_tool_category(sel_tool)
+            st.markdown(
+                f"**Category:** {category}  ·  **Entity:** {sel_tool.entity or '—'}  ·  "
+                f"**Operation:** {sel_tool.operation or '—'}"
+            )
+            # A validation tool only authenticates the one correct credential set — pre-fill it
+            # so the call flows through, and show it so a manual user knows the right values
+            # (edit any field to test a wrong-credential failure).
+            if category == CATEGORY_VALIDATION:
+                cred_defaults = reg.credential_defaults(tool_name)
+                if cred_defaults:
+                    cred_str = ", ".join(f"{k} = `{v}`" for k, v in cred_defaults.items())
+                    st.caption(f"Correct credentials (pre-filled): {cred_str}. "
+                               "Change any field to test a failure.")
+        payload, submitted, err = _manual_tool_form(schemas[tool_name], defaults=cred_defaults)
         if submitted and err:
             st.error(err)
         elif submitted:
             outcome = reg.dispatch(tool_name, payload)
+            # Route through the SAME tracing the agent loop uses (agent_runner) so the
+            # recorded output is byte-identical to what the agent receives for this input —
+            # including the ``_trace_nonce`` the agent path stamps on. Logging raw
+            # ``outcome.content`` here dropped that field, so the manual result diverged from
+            # the agent's for the same call.
+            sent_content = record_dispatch(
+                tool_name, payload, outcome.content, outcome.is_error)
             SS.manual_log.insert(0, {
                 "tool": tool_name, "input": payload,
-                "content": outcome.content, "is_error": outcome.is_error})
+                "output": sent_content, "is_error": outcome.is_error})
         if st.button("Reset environment", key="manual_reset",
                      help="Rebuild the store from the seed data and clear the call history."):
             _new_manual_env(pd, scenario)
             st.rerun()
     with right:
-        st.markdown("**Current store state**")
-        snap = {n: recs for n, recs in store.snapshot().items() if recs}
-        if snap:
-            for n, recs in snap.items():
-                st.caption(f"{n} — {len(recs)} record(s)")
-                st.table(recs)
+        # The store state is the AGENT's simulation tool calls (every tool call across the
+        # scenario runs), grouped by tool — NOT the entity record store, and NOT the manual
+        # sandbox calls (those live in the "Call history" list below). It auto-populates from
+        # the scenario runs; each call is shown as one flat object of its field values, matching
+        # exactly what "Save store state" writes.
+        st.markdown("**Store state** — agent simulation tool calls (per tool)")
+        sim_calls = _simulation_call_log()  # newest-first
+        if sim_calls:
+            by_tool: dict[str, list[dict]] = {}
+            for entry in sim_calls:
+                by_tool.setdefault(entry["tool"], []).append(entry)
+            for tool_name, entries in by_tool.items():
+                with st.expander(f"{tool_name} — {len(entries)} call(s)", expanded=False):
+                    for entry in entries:  # newest first
+                        # Flat merged values (input + output), matching the saved cache format.
+                        merged: dict = {}
+                        for part in ("input", "output"):
+                            values = entry.get(part)
+                            if isinstance(values, dict):
+                                merged.update(values)
+                        if entry.get("is_error"):
+                            merged["is_error"] = True
+                        st.json(merged)
         else:
-            st.caption("Store is empty — create a record to see it appear here.")
+            st.caption("No simulation tool calls yet — run the scenarios first.")
+
+        if st.button("Save store state", key="manual_save",
+                     help=f"Write the SIMULATION's tool calls (every agent tool call across the "
+                          f"scenario runs, grouped by tool) to a JSON file under {CACHE_DIR}."):
+            # Reuse the same simulation log shown in the panel above, so the saved file is
+            # exactly what's displayed.
+            if not sim_calls:
+                st.warning("No simulation tool calls yet — run the scenarios first.")
+            else:
+                path = save_store_state(
+                    sim_calls, cache_dir=CACHE_DIR, label=str(getattr(pd, "name", "simulation")),
+                    process=getattr(pd, "name", None))
+                st.success(f"Saved simulation tool log to {os.path.relpath(path)}")
 
     st.markdown("**Call history** (newest first)")
     if not SS.manual_log:
@@ -1172,7 +1319,7 @@ def _manual_tool_sandbox(pd) -> None:
             st.markdown("Input")
             st.json(entry["input"])
             st.markdown("Result")
-            st.json(entry["content"])
+            st.json(entry["output"])
 
 
 pd = SS.pd
@@ -1253,7 +1400,7 @@ if scenarios:
         "what each one does, the seed data each scenario starts with, and any injected faults. "
         "No model calls here — this is exactly what the run in the next step uses."
     )
-    preview_reg = MockToolRegistry(pd, EntityStore(pd), restrict_to_defined_tools=restrict_tools)
+    preview_reg = MockToolRegistry(pd, EntityStore(pd))
     st.markdown("**Tools available to the agent**")
     st.markdown(_env_catalog_html(preview_reg.catalog()), unsafe_allow_html=True)
 

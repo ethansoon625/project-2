@@ -15,12 +15,8 @@ from typing import Callable
 
 from sim_harness import llm
 from sim_harness.config import get_settings
-from sim_harness.mock_env import TOOL_CALL_NAME, EntityStore, MockToolRegistry
-from sim_harness.prompts import (
-    AGENT_SYSTEM_PROMPT,
-    AGENT_SYSTEM_PROMPT_RESTRICTED,
-    build_agent_context,
-)
+from sim_harness.mock_env import EntityStore, MockToolRegistry
+from sim_harness.prompts import AGENT_SYSTEM_PROMPT, build_agent_context
 from sim_harness.schema import ExecutionTrace, ProcessDefinition, Scenario, TraceEvent
 from tool_tracing import TOOL_CALL_LOG, record_dispatch, reset_log
 
@@ -35,14 +31,12 @@ def run_scenario(
     model: str | None = None,
     max_turns: int | None = None,
     on_event: Callable[[TraceEvent], None] | None = None,
-    restrict_to_defined_tools: bool = False,
 ) -> tuple[ExecutionTrace, EntityStore]:
     """Execute ``scenario`` and return its trace plus the resulting entity store.
 
     ``on_event`` is called for each event as it happens (used by the UI for live
-    streaming). The returned store is the final state the evaluator checks. When
-    ``restrict_to_defined_tools`` is True the agent is offered ONLY the process's own
-    (file-defined) tools — the built-in control tools are withheld.
+    streaming). The returned store is the final state the evaluator checks. The agent is
+    offered the process's own tools, each as its own function.
     """
     settings = get_settings()
     client = client or llm.get_client(api_key)
@@ -50,11 +44,9 @@ def run_scenario(
     max_turns = settings.agent_max_turns if max_turns is None else max_turns
 
     store = EntityStore(pd, scenario)
-    registry = MockToolRegistry(pd, store, scenario, restrict_to_defined_tools=restrict_to_defined_tools)
+    registry = MockToolRegistry(pd, store, scenario)
     tools = registry.anthropic_tools()
-    sys_prompt = AGENT_SYSTEM_PROMPT_RESTRICTED if restrict_to_defined_tools else AGENT_SYSTEM_PROMPT
-    context = build_agent_context(pd, include_builtin_tools=not restrict_to_defined_tools)
-    system = llm.cached_system(sys_prompt + "\n\n" + context)
+    system = llm.cached_system(AGENT_SYSTEM_PROMPT + "\n\n" + build_agent_context(pd))
 
     trace = ExecutionTrace(scenario_id=scenario.id)
 
@@ -70,28 +62,12 @@ def run_scenario(
     def capture_trace() -> None:
         """Snapshot the tool-tracing inputs onto the trace for per-step verification.
 
-        Assistant ``tool_use`` blocks are unwrapped from the ``tool_call`` envelope to the
-        real tool name/args they invoked, so downstream reconciliation (which matches the
-        transcript against the executed log by name + args) sees real tool names — the
-        wrapper is a transport detail the tracing layer never has to know about.
+        Tools are individual functions, so assistant ``tool_use`` blocks already carry the
+        real tool name/args — downstream reconciliation (which matches the transcript against
+        the executed log by name + args) reads them directly.
         """
-        trace.api_messages = [
-            _unwrap_assistant_message(m) for m in messages if m.get("role") == "assistant"
-        ]
+        trace.api_messages = [m for m in messages if m.get("role") == "assistant"]
         trace.tool_trace_log = [dict(r) for r in TOOL_CALL_LOG]
-
-    def _unwrap_assistant_message(m: dict) -> dict:
-        content = m.get("content")
-        if not isinstance(content, list):
-            return dict(m)
-        blocks = []
-        for b in content:
-            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == TOOL_CALL_NAME:
-                real_name, real_args = registry.unwrap_call(b.get("name"), b.get("input") or {})
-                blocks.append({**b, "name": real_name, "input": real_args})
-            else:
-                blocks.append(b)
-        return {**m, "content": blocks}
 
     messages: list[dict] = [{"role": "user", "content": scenario.goal_prompt}]
 
@@ -122,10 +98,9 @@ def run_scenario(
             messages.append({"role": "assistant", "content": llm.serialize_content(response.content)})
             tool_results = []
             for tu in tool_uses:
-                # The agent invokes every tool through the single `tool_call` function; unwrap
-                # it to the real tool name + arguments so the trace, dispatch, and tracing log
-                # all record the actual tool (not the wrapper).
-                tool_name, tool_input = registry.unwrap_call(tu.name, dict(tu.input))
+                # Tools are individual functions, so the tool_use block already names the real
+                # tool and carries its arguments — dispatch it directly.
+                tool_name, tool_input = tu.name, dict(tu.input)
                 emit(TraceEvent(kind="tool_call", tool_name=tool_name, tool_input=tool_input))
                 outcome = registry.dispatch(tool_name, tool_input)
                 emit(
@@ -136,8 +111,9 @@ def run_scenario(
                         is_error=outcome.is_error,
                     )
                 )
-                # Log the real dispatch and nonce-stamp the content the agent sees, so per-step
-                # verification can reconcile claimed-vs-executed and check grounding.
+                # Log the real dispatch so per-step verification can reconcile emitted-vs-executed
+                # calls by name+args. The returned content is what the agent sees (no harness
+                # fields added — the nonce stays in the log only).
                 sent_content = record_dispatch(
                     tool_name, tool_input, outcome.content, outcome.is_error
                 )

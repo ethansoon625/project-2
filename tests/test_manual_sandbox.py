@@ -80,5 +80,42 @@ def test_manual_sandbox_plain_pd_returns_seeded_record():
     entry = at.session_state["manual_log"][0]
     assert entry["tool"] == "FetchTransaction"
     assert entry["is_error"] is False
-    result = entry["content"].get("result", [])
+    result = entry["output"].get("result", [])
     assert result and result[0]["txn_id"] == "TXN-1" and result[0]["status"] == "settled"
+
+
+def test_manual_sandbox_save_store_state_writes_simulation_tool_log(tmp_path, monkeypatch):
+    """Clicking 'Save store state' writes the SIMULATION's tool calls (grouped by tool) — the
+    agent's tool calls across the scenario runs, NOT the manual calls and NOT the entity store."""
+    from sim_harness.schema import ExecutionTrace, TraceEvent
+
+    # app.py reads CACHE_DIR from this env var; point it at a temp dir so the test is isolated.
+    monkeypatch.setenv("SIM_HARNESS_CACHE_DIR", str(tmp_path))
+
+    # A simulated run: one agent tool call (input) + its result (output).
+    trace = ExecutionTrace(scenario_id="scn_happy", events=[
+        TraceEvent(kind="tool_call", tool_name="FetchTransaction", tool_input={"txn_id": "TXN-1"}),
+        TraceEvent(kind="tool_result", tool_name="FetchTransaction",
+                   tool_result={"result": [{"txn_id": "TXN-1", "status": "settled"}]}, is_error=False),
+    ])
+
+    at = AppTest.from_file(str(APP), default_timeout=60)
+    at.session_state["pd"] = _pd()
+    at.session_state["scenarios"] = _scenarios()
+    at.session_state["runs"] = [(_scenarios()[0], trace, None)]
+    at.run()
+    assert not at.exception, at.exception
+
+    next(b for b in at.button if b.label == "Save store state").click().run()
+    assert not at.exception, at.exception
+
+    written = list(tmp_path.glob("store_*.json"))
+    assert len(written) == 1
+    import json
+    payload = json.loads(written[0].read_text())
+    assert payload["process"] == "pos"
+    # No entity store is saved; the content is the simulation's tool calls, grouped by tool.
+    assert "store" not in payload
+    calls = payload["tool_calls"]["FetchTransaction"]
+    assert calls and calls[0]["txn_id"] == "TXN-1"  # the input value is captured
+    assert calls[0]["result"][0]["txn_id"] == "TXN-1"  # the output value too

@@ -31,7 +31,7 @@ CATALOG = _ROOT / "examples" / "global_catalog.json"
 
 # You specified `claude-opus-4-6` (valid, active). Latest / most capable Opus is
 # `claude-opus-4-8` — change this one line to switch.
-MODEL = "claude-opus-4-6"
+MODEL = "claude-opus-4-8"
 MAX_TOKENS = 2048
 MAX_TURNS = 10
 
@@ -48,7 +48,7 @@ def run(task: str) -> None:
 
     client = anthropic.Anthropic()        # reads ANTHROPIC_API_KEY from the env
     registry = build_registry()
-    tools = registry.anthropic_tools()    # the single `tool_call` function (table in its schema)
+    tools = registry.anthropic_tools()    # each business tool as its own function
     messages: list[dict] = [{"role": "user", "content": task}]
     call_log: list[dict] = []             # (turn, tool, input, output) per call
 
@@ -79,9 +79,8 @@ def run(task: str) -> None:
         for block in response.content:
             if block.type != "tool_use":
                 continue
-            # The agent calls every tool through the single `tool_call` function; unwrap it
-            # to the real tool name + arguments before dispatching.
-            tool_name, tool_input = registry.unwrap_call(block.name, dict(block.input))
+            # Each tool is its own function, so the block already names the real tool.
+            tool_name, tool_input = block.name, dict(block.input)
             outcome = registry.dispatch(tool_name, tool_input)  # ToolOutcome(content, is_error)
             tag = "ERROR " if outcome.is_error else ""
             print(f"  [mock] {tool_name}({json.dumps(tool_input)}) -> "

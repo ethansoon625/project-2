@@ -451,6 +451,19 @@ def _returns_fields_from_schema(output_schema: dict | None) -> dict[str, str]:
     return {name: (spec or {}).get("type", "string") for name, spec in props.items()}
 
 
+# A few catalog tools ACT ON a record the catalog never links them to: they carry no entity
+# field, and their free-text verb ("audit"/"review") doesn't classify as a CRUD op, so the mock
+# would otherwise return a blind success for any input. Bind them explicitly to the entity they
+# reference (via the id parameter they take) with a non-CRUD ``compute`` op, so dispatch verifies
+# the referenced record exists (see MockToolRegistry._missing_reference) instead of a false
+# positive. This is wiring the catalog omits — drop an entry once the catalog declares it.
+_ACTION_TOOL_BINDINGS: dict[str, tuple[str, str]] = {
+    # AuditHardwareInventory filters "by merchant ID"; merchant_id is MerchantAccount's key
+    # (POSTerminal has no merchant_id field), so an unknown merchant must fail against it.
+    "AuditHardwareInventory": ("MerchantAccount", "compute"),
+}
+
+
 def _tool_from_def(td: dict, entities_tokens: dict[str, list[str]]) -> Tool:
     desc = (td.get("description") or td.get("name") or "").strip()
     if td.get("implementation_hint"):
@@ -461,6 +474,10 @@ def _tool_from_def(td: dict, entities_tokens: dict[str, list[str]]) -> Tool:
     # Only genuine CRUD tools bind to an entity store; action tools fall back to a
     # schema-shaped success response built from their output fields.
     entity = _bind_entity(td, entities_tokens) if operation else None
+    # An explicit action-tool binding overrides inference (see _ACTION_TOOL_BINDINGS).
+    override = _ACTION_TOOL_BINDINGS.get(td.get("name") or "")
+    if override:
+        entity, operation = override
     return Tool(
         name=_tool_name(td.get("name") or td.get("id") or "tool"),
         description=desc,

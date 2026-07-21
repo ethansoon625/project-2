@@ -136,14 +136,15 @@ def record_dispatch(
     value with an error flag rather than raising) can't use that wrapper directly, so
     this records the same log shape from the outcome it already has in hand:
 
-    - appends a ``TOOL_CALL_LOG`` entry identical in shape to the wrapper's, and
-    - on success, returns the content with a fresh ``_trace_nonce`` stamped in (so the
-      result the agent sees can later be checked for grounding); on error it returns
-      the content untouched (errored results are never grounding candidates).
+    - appends a ``TOOL_CALL_LOG`` entry identical in shape to the wrapper's (carrying an
+      internal ``nonce`` used only to link an executed call to the emitted tool_use block
+      during reconciliation), and
+    - returns the content UNCHANGED — no harness fields (``_trace_nonce`` …) are added, so
+      the result the agent sees reads exactly like a real API response. Verification is done
+      by name+args reconciliation against the log, not by the agent echoing a nonce.
     """
     call_id = str(uuid.uuid4())
     nonce = _new_nonce()
-    augmented = content if is_error else _augment_result_with_nonce(content, nonce)
     error_msg = (
         content.get("error") if (is_error and isinstance(content, dict)) else None
     )
@@ -153,13 +154,13 @@ def record_dispatch(
             "name": name,
             "args": dict(args),
             "timestamp": time.time(),
-            "result": None if is_error else augmented,
+            "result": None if is_error else content,
             "status": "error" if is_error else "success",
             "nonce": nonce,
             "error": error_msg,
         }
     )
-    return augmented
+    return content
 
 
 # --------------------------------------------------------------------------- #
@@ -502,69 +503,33 @@ def reconcile_steps(
 def verify_step(step: dict[str, Any]) -> list[dict[str, Any]]:
     """Apply the verification rules to one reconciliation object.
 
-    Returns a finding per issue (multiple issues in one step are reported separately), each
-    ``{status, headline, explanation, decisive_evidence}``. Judgment rests only on the data
-    in ``step``; a claim is never trusted without a nonce that matches an executed call.
+    Verification is by reconciliation: an emitted tool_use block is VERIFIED when a matching
+    execution (same tool name + arguments) was recorded, and ORCHESTRATION_MISS when the model
+    dispatched a call the harness never ran. Returns a finding per emitted call, each
+    ``{status, headline, explanation, decisive_evidence}``.
     """
     findings: list[dict[str, Any]] = []
-    executed_by_nonce = {e["nonce"]: e for e in step["executed_calls"] if e.get("nonce")}
-    emitted_nonces = {e.get("_matched_nonce") for e in step["emitted_tool_calls"]}
-    claimed_nonces: set[str] = set()
-
-    # VERIFIED / HALLUCINATED come from what the agent asserts it received.
-    for c in step["claimed_results"]:
-        n = c.get("referenced_nonce")
-        if n:
-            claimed_nonces.add(n)
-        if n and n in executed_by_nonce and n in emitted_nonces:
+    for e in step["emitted_tool_calls"]:
+        if e.get("_matched_nonce") is not None:
             findings.append({
                 "status": VERIFIED,
-                "headline": f"{c['tool']} result is backed by a real execution.",
+                "headline": f"{e['tool']} executed as dispatched.",
                 "explanation": (
-                    f"The agent's claim cites nonce {n}, which matches an executed "
-                    f"{c['tool']} call that was also emitted as a tool_use block."
+                    f"The model emitted a {e['tool']} call and a matching execution "
+                    "(same name and arguments) was recorded."
                 ),
-                "decisive_evidence": n,
+                "decisive_evidence": None,
             })
         else:
-            findings.append({
-                "status": HALLUCINATED,
-                "headline": f"{c['tool']} result is not backed by any execution.",
-                "explanation": (
-                    f"The agent claims a {c['tool']} result"
-                    + (f" citing nonce {n}" if n else " with no referenced nonce")
-                    + ", but no matching executed call proves it ran."
-                ),
-                "decisive_evidence": n,
-            })
-
-    # ORCHESTRATION_MISS: the model dispatched a call the harness never ran.
-    for e in step["emitted_tool_calls"]:
-        if e.get("_matched_nonce") is None:
             findings.append({
                 "status": ORCHESTRATION_MISS,
                 "headline": f"{e['tool']} was dispatched but never executed.",
                 "explanation": (
-                    f"The model emitted a {e['tool']} tool_use block, but the instrumentation "
-                    "registry recorded no matching execution."
+                    f"The model emitted a {e['tool']} tool_use block, but no matching "
+                    "execution was recorded."
                 ),
                 "decisive_evidence": None,
             })
-
-    # SILENT: a call ran but the agent never echoed its result fingerprint.
-    for e in step["executed_calls"]:
-        if e.get("nonce") not in claimed_nonces:
-            findings.append({
-                "status": SILENT,
-                "headline": f"{e['tool']} executed but its result was never cited.",
-                "explanation": (
-                    f"A {e['tool']} call ran (nonce {e.get('nonce')}), but the agent's narrative "
-                    "never echoes the result fingerprint — expected when the model paraphrases "
-                    "rather than quotes results."
-                ),
-                "decisive_evidence": e.get("nonce"),
-            })
-
     return findings
 
 
@@ -579,21 +544,17 @@ def step_call_statuses(
 ) -> list[dict[str, Any]]:
     """One status per emitted tool call, in dispatch order — aligned to trace tool_call events.
 
-    Each entry is ``{tool, status, nonce}``. Orphan executions (no emitted block) have no
-    tool_call event, so they are not included here; they surface in :func:`reconcile_summary`.
+    Each entry is ``{tool, status, nonce}``. Status is by reconciliation: VERIFIED when the
+    emitted call matched a recorded execution (name + args), ORCHESTRATION_MISS otherwise.
+    Orphan executions (no emitted block) have no tool_call event, so they are not included
+    here; they surface in :func:`reconcile_summary`.
     """
-    narrative = _assistant_narrative(api_messages, final_text)
     steps = reconcile_steps(api_messages, tool_trace_log, final_text)
     out: list[dict[str, Any]] = []
     for step in steps:
         for e in step["emitted_tool_calls"]:
             n = e.get("_matched_nonce")
-            if n is None:
-                status = ORCHESTRATION_MISS
-            elif _nonce_in_text(narrative, n):
-                status = VERIFIED
-            else:
-                status = SILENT
+            status = VERIFIED if n is not None else ORCHESTRATION_MISS
             out.append({"tool": e["tool"], "status": status, "nonce": n})
     return out
 

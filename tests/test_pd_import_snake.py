@@ -46,7 +46,9 @@ CATALOG = {
             "id": "tooldef-authenticate_user",
             "name": "AuthenticateUser",
             "description": "Authenticate into a system.",
-            "input_schema": {"properties": {"username": {"type": "string"}}, "required": ["username"]},
+            "input_schema": {"properties": {"username": {"type": "string"},
+                                            "password": {"type": "string"}},
+                             "required": ["username", "password"]},
             "output_schema": {"properties": {"authenticated": {"type": "boolean"}}},
         },
     ],
@@ -283,46 +285,40 @@ def test_map_enrichment_folds_stats():
     assert "resolved cleanly" in pd.description
 
 
-def test_restrict_offers_only_file_defined_tools():
+def test_agent_offered_only_business_tools_control_tools_manual_only():
     from sim_harness.mock_env import EntityStore, MockToolRegistry
 
     pd = _pd()
     defined = {t.name for t in pd.tools}
+    reg = MockToolRegistry(pd, EntityStore(pd))
 
-    restricted = MockToolRegistry(pd, EntityStore(pd), restrict_to_defined_tools=True)
-    offered = {t["name"] for t in restricted.tool_schemas()}
-    assert offered == defined  # no get_decision_options / evaluate_condition / check_permission
+    # The agent is offered only the process's own tools — no built-in control tools.
+    agent_tools = {t["name"] for t in reg.anthropic_tools()}
+    assert agent_tools == defined
     for builtin in ("get_decision_options", "evaluate_condition", "check_permission"):
-        assert builtin not in offered
+        assert builtin not in agent_tools
 
-    # Default (unrestricted) still injects the built-in control tools.
-    unrestricted = MockToolRegistry(pd, EntityStore(pd))
-    offered_all = {t["name"] for t in unrestricted.tool_schemas()}
-    assert defined < offered_all
-    assert {"get_decision_options", "evaluate_condition", "check_permission"} <= offered_all
+    # The manual/debug sandbox table DOES still include the control tools.
+    table = {t["name"] for t in reg.tool_schemas()}
+    assert {"get_decision_options", "evaluate_condition", "check_permission"} <= table
 
 
-def test_agent_is_offered_a_single_tool_call_function():
-    """The agent sees ONE `tool_call` function; the real tools live in its enum + the
-    schema table, and `unwrap_call` resolves a wrapped call to (tool_name, arguments)."""
-    from sim_harness.mock_env import TOOL_CALL_NAME, EntityStore, MockToolRegistry
+def test_agent_is_offered_individual_tool_functions():
+    """The agent sees each business tool as its own first-class function (no wrapper)."""
+    from sim_harness.mock_env import EntityStore, MockToolRegistry
 
     pd = _pd()
     reg = MockToolRegistry(pd, EntityStore(pd))
 
     offered = reg.anthropic_tools()
-    assert [t["name"] for t in offered] == [TOOL_CALL_NAME]  # exactly one function offered
-    enum = offered[0]["input_schema"]["properties"]["tool_name"]["enum"]
-    assert set(enum) == {t["name"] for t in reg.tool_schemas()}  # enum == the table's names
-    assert "SearchMerchant" in enum and "get_decision_options" in enum
-
-    # A wrapped call unwraps to the inner tool + args, and dispatch runs the real tool.
-    name, args = reg.unwrap_call(
-        TOOL_CALL_NAME, {"tool_name": "SearchMerchant", "arguments": {"merchant_id": "M-1"}}
-    )
-    assert name == "SearchMerchant" and args == {"merchant_id": "M-1"}
-    # Dispatch also tolerates the raw envelope directly (defensive unwrap).
-    out = reg.dispatch(TOOL_CALL_NAME, {"tool_name": "SearchMerchant", "arguments": {"merchant_id": "M-1"}})
+    names = {t["name"] for t in offered}
+    assert "SearchMerchant" in names
+    assert "get_decision_options" not in names  # control tools are not offered to the agent
+    # Each offered tool is a first-class function with its own input_schema.
+    sm = next(t for t in offered if t["name"] == "SearchMerchant")
+    assert sm["input_schema"]["type"] == "object"
+    # Dispatch runs the real tool directly by name.
+    out = reg.dispatch("SearchMerchant", {"merchant_id": "M-1"})
     assert out.is_error is False
 
 
@@ -333,19 +329,20 @@ def test_upsert_tool_opens_then_updates_without_error():
     from sim_harness.mock_env import EntityStore, MockToolRegistry
 
     pd = _pd()
-    reg = MockToolRegistry(pd, EntityStore(pd), restrict_to_defined_tools=True)
+    reg = MockToolRegistry(pd, EntityStore(pd))
 
     # First call: no SupportTicket exists yet -> upsert opens one (minting the key), no error.
+    # Create returns the created resource.
     opened = reg.dispatch("ManageSupportTicket", {"status": "open"})
     assert opened.is_error is False
-    assert opened.content["status"] == "created"
-    new_id = opened.content["record"]["ticket_id"]
+    new_id = opened.content["ticket_id"]
     assert new_id  # a key was minted
+    assert opened.content["status"] == "open"
 
-    # Second call keyed to that ticket: updates it in place, still no error.
+    # Second call keyed to that ticket: updates it in place, returns the updated resource.
     updated = reg.dispatch("ManageSupportTicket", {"ticket_id": new_id, "status": "resolved"})
     assert updated.is_error is False
-    assert updated.content["status"] == "updated" and updated.content["matched"] == 1
+    assert updated.content["ticket_id"] == new_id and updated.content["status"] == "resolved"
 
 
 def test_upsert_description_heuristic_needs_contiguous_phrase():
@@ -369,7 +366,7 @@ def test_upsert_with_nonexistent_key_errors_and_does_not_create():
 
     pd = _pd()
     store = EntityStore(pd)
-    reg = MockToolRegistry(pd, store, restrict_to_defined_tools=True)
+    reg = MockToolRegistry(pd, store)
 
     before = len(store.query("SupportTicket", {}))
     out = reg.dispatch("ManageSupportTicket", {"ticket_id": "TICKET-DOES-NOT-EXIST", "status": "x"})
@@ -380,28 +377,37 @@ def test_upsert_with_nonexistent_key_errors_and_does_not_create():
     assert store.query("SupportTicket", {"ticket_id": "TICKET-DOES-NOT-EXIST"}) == []
 
 
-def test_restricted_agent_context_omits_builtins():
+def test_agent_context_has_no_control_tool_or_wrapper_wording():
     from sim_harness.prompts import build_agent_context
 
     pd = _pd()
-    restricted = build_agent_context(pd, include_builtin_tools=False)
-    assert "CONTROL TOOLS" not in restricted
-    assert "get_decision_options" not in restricted
-    full = build_agent_context(pd, include_builtin_tools=True)
-    assert "CONTROL TOOLS" in full
+    ctx = build_agent_context(pd)
+    # The context is a plain brief — no control-tool advertising, no single-function wrapper.
+    assert "CONTROL TOOLS" not in ctx
+    assert "get_decision_options" not in ctx
+    assert "tool_call" not in ctx
 
 
 def test_action_tool_returns_schema_shaped_success():
     from sim_harness.mock_env import EntityStore, MockToolRegistry
 
     pd = _pd()
-    reg = MockToolRegistry(pd, EntityStore(pd), restrict_to_defined_tools=True)
-    # AuthenticateUser has no real CRUD entity -> deterministic success shaped like its
-    # output_schema, NOT a calculator result or an empty lookup.
-    out = reg.dispatch("AuthenticateUser", {"username": "agent.rossi", "password": "x"})
-    assert out.is_error is False
-    assert out.content.get("authenticated") is True
-    assert "result" not in out.content  # not the calc.formula backend
+    reg = MockToolRegistry(pd, EntityStore(pd))
+    good_user = reg._secret_for("username")
+    good_pass = reg._secret_for("password")
+
+    # A validation tool authenticates only when EVERY auth input matches the run's values.
+    # Wrong password fails.
+    wrong_pw = reg.dispatch("AuthenticateUser", {"username": good_user, "password": "nope"})
+    assert wrong_pw.is_error is False and wrong_pw.content.get("authenticated") is False
+    assert "result" not in wrong_pw.content  # not the calc.formula backend
+    # Wrong username fails even with the right password (no false positive on identity).
+    wrong_user = reg.dispatch("AuthenticateUser", {"username": "agent.rossi", "password": good_pass})
+    assert wrong_user.content.get("authenticated") is False
+
+    # Correct username AND password authenticates.
+    ok = reg.dispatch("AuthenticateUser", {"username": good_user, "password": good_pass})
+    assert ok.content.get("authenticated") is True
 
     # A genuine data read against an empty store still honestly returns nothing. This
     # SearchMerchant declares two scalar output fields (not a single collection), so the

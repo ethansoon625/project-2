@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from sim_harness import llm
 from sim_harness.config import get_settings
-from sim_harness.control_tools import CONTROL_TOOL_NAMES
 from sim_harness.prompts import (
     EMIT_SCENARIOS_TOOL,
     SCENARIO_SYSTEM_PROMPT,
@@ -36,13 +35,11 @@ def build_scenarios(
     client: llm.LLMClient | None = None,
     api_key: str | None = None,
     model: str | None = None,
-    restrict_to_defined_tools: bool = False,
 ) -> list[Scenario]:
     """Generate and PD-reconcile a set of scenarios for the given process.
 
-    When ``restrict_to_defined_tools`` is True, expected tool calls are reconciled against
-    only the process's own tools (the built-in control tools aren't available to
-    the agent, so they're never valid expectations).
+    Expected tool calls are reconciled against the process's own tools only — the agent is
+    offered no built-in control tools, so they are never valid expectations.
     """
     settings = get_settings()
     n = settings.default_exception_scenarios if n_exceptions is None else n_exceptions
@@ -60,22 +57,17 @@ def build_scenarios(
         max_retries=settings.pd_max_retries,
         temperature=settings.temperature,
     )
-    return [_reconcile(pd, s, restrict_to_defined_tools) for s in result.scenarios]
+    return [_reconcile(pd, s) for s in result.scenarios]
 
 
-def _reconcile(
-    pd: ProcessDefinition, scenario: Scenario, restrict_to_defined_tools: bool = False
-) -> Scenario:
+def _reconcile(pd: ProcessDefinition, scenario: Scenario) -> Scenario:
     """Drop references to PD objects that don't exist, keeping the scenario runnable."""
     step_ids = {s.id for s in pd.steps}
     tool_names = {t.name for t in pd.tools}
     entity_names = {e.name for e in pd.entities}
-    # Control tools are valid expected calls even though they aren't PD tools —
-    # unless the agent is restricted to only the process's own tools.
-    if restrict_to_defined_tools:
-        callable_names = tool_names
-    else:
-        callable_names = tool_names | set(CONTROL_TOOL_NAMES)
+    # The agent is offered only the process's own tools, so those are the only valid
+    # expected calls.
+    callable_names = tool_names
 
     scenario.expected_step_ids = [s for s in scenario.expected_step_ids if s in step_ids]
     scenario.expected_tool_calls = [t for t in scenario.expected_tool_calls if t in callable_names]
