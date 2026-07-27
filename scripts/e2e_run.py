@@ -1,7 +1,8 @@
 """Headless end-to-end run of the harness against the live Claude API.
 
 Runs the full pipeline without Streamlit and prints a readable summary:
-  import_pd_files -> build_scenarios -> run_scenario (per scenario) -> evaluate -> readiness
+  import_pd_files -> build_scenarios -> build_tool_value_cache -> run_scenario (per scenario)
+  -> evaluate -> readiness
 
 A workflow is supplied ONLY as JSON files — a process_definition.json plus a global_catalog.json
 that defines its tools/entities (required, not bundled), optionally with an all_map.json.
@@ -9,14 +10,13 @@ that defines its tools/entities (required, not bundled), optionally with an all_
 Usage:
   python scripts/e2e_run.py <process_definition.json> <global_catalog.json> [all_map.json ...]
 
-With no arguments it falls back to examples/global_catalog.json alone (tools + entities, no
-workflow graph). Reads ANTHROPIC_API_KEY from the environment or a local .env file.
+At least one JSON file is required (the tool set must be provided). Reads ANTHROPIC_API_KEY
+from the environment or a local .env file.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
 
 from dotenv import load_dotenv
@@ -25,14 +25,11 @@ from sim_harness import llm
 from sim_harness.agent_runner import run_scenario
 from sim_harness.config import get_settings
 from sim_harness.evaluator import evaluate
-from sim_harness.pd_map_import import import_global_catalog, import_pd_files
+from sim_harness.pd_map_import import import_pd_files
 from sim_harness.readiness import DIMENSION_WEIGHTS, build_readiness
 from sim_harness.scenario_builder import build_scenarios
 from sim_harness.schema import EvalResult
-
-_EXAMPLE_CATALOG = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "global_catalog.json"
-)
+from sim_harness.tool_value_cache import build_tool_value_cache
 
 
 def main() -> int:
@@ -43,14 +40,15 @@ def main() -> int:
         return 1
 
     paths = sys.argv[1:]
+    if not paths:
+        print("ERROR: supply at least a global_catalog.json (and usually a process_definition.json).")
+        print("Usage: python scripts/e2e_run.py <process_definition.json> <global_catalog.json> "
+              "[all_map.json ...]")
+        return 1
     print("\n=== 1. Loading normalized PD output from JSON ===")
-    if paths:
-        print(f"Files: {', '.join(paths)}")
-        datas = [json.loads(open(p, encoding="utf-8").read()) for p in paths]
-        pd = import_pd_files(datas)
-    else:
-        print(f"No files given — using {_EXAMPLE_CATALOG} alone (tools + entities only).")
-        pd = import_global_catalog(json.loads(open(_EXAMPLE_CATALOG, encoding="utf-8").read()))
+    print(f"Files: {', '.join(paths)}")
+    datas = [json.loads(open(p, encoding="utf-8").read()) for p in paths]
+    pd = import_pd_files(datas)
     print(f"Process: {pd.name}  (domain: {pd.domain})")
     print(f"  steps={len(pd.steps)} decisions={len(pd.decisions)} tools={len(pd.tools)} "
           f"entities={len(pd.entities)} skills={len(pd.skills)}")
@@ -66,6 +64,11 @@ def main() -> int:
         print(f"       goal: {sc.goal_prompt}")
         if sc.injected_failures:
             print(f"       injected: {[f.tool + ':' + f.mode for f in sc.injected_failures]}")
+
+    print("\n=== 2b. Mocking scenarios into the per-tool value cache ===")
+    cache_dir = build_tool_value_cache(pd, scenarios)
+    n_files = len(list(cache_dir.glob("*.json")))
+    print(f"   wrote {n_files} tool value file(s) to {cache_dir}")
 
     print("\n=== 3. Running agent + 4. Evaluating (with LLM judge) ===")
     judge_client = llm.get_client()

@@ -18,6 +18,7 @@ from sim_harness.config import get_settings
 from sim_harness.mock_env import EntityStore, MockToolRegistry
 from sim_harness.prompts import AGENT_SYSTEM_PROMPT, build_agent_context
 from sim_harness.schema import ExecutionTrace, ProcessDefinition, Scenario, TraceEvent
+from sim_harness.tool_value_cache import ToolValueCache, default_cache_dir
 from tool_tracing import TOOL_CALL_LOG, record_dispatch, reset_log
 
 MAX_TOKENS = 2000
@@ -71,6 +72,14 @@ def run_scenario(
 
     messages: list[dict] = [{"role": "user", "content": scenario.goal_prompt}]
 
+    # Per-tool VALUE cache, built from the scenarios ahead of the run (see
+    # sim_harness.tool_value_cache.build_tool_value_cache): one JSON file per exercised tool with
+    # its expected input/output pairs. On each call we REPLAY a recorded output for an exact
+    # expected-input match — so an id like TID-5501 has one visible source — unless this scenario
+    # injects a fault on that call (then we let the live mock produce the error). Any other input
+    # falls through to the mock. The cache is read-only here; the build step wrote it.
+    value_cache = ToolValueCache.load(default_cache_dir())
+
     try:
         for turn in range(max_turns):
             trace.turns = turn + 1
@@ -102,27 +111,41 @@ def run_scenario(
                 # tool and carries its arguments — dispatch it directly.
                 tool_name, tool_input = tu.name, dict(tu.input)
                 emit(TraceEvent(kind="tool_call", tool_name=tool_name, tool_input=tool_input))
-                outcome = registry.dispatch(tool_name, tool_input)
+                # Value cache: replay the scenario-derived output for an exact expected-input
+                # match (so an id like TID-5501 has one visible source). Skip the replay when
+                # this scenario injects a fault on the call — the fault is scenario-specific, so
+                # let the live mock produce the error rather than serve a cached success. Any
+                # other input also falls through to the mock.
+                hit = (
+                    None
+                    if registry.matching_failure(tool_name, tool_input) is not None
+                    else value_cache.match_expected(tool_name, tool_input)
+                )
+                if hit is not None:
+                    content, is_error = hit.output, hit.is_error
+                else:
+                    outcome = registry.dispatch(tool_name, tool_input)
+                    content, is_error = outcome.content, outcome.is_error
                 emit(
                     TraceEvent(
                         kind="tool_result",
                         tool_name=tool_name,
-                        tool_result=outcome.content,
-                        is_error=outcome.is_error,
+                        tool_result=content,
+                        is_error=is_error,
                     )
                 )
                 # Log the real dispatch so per-step verification can reconcile emitted-vs-executed
                 # calls by name+args. The returned content is what the agent sees (no harness
                 # fields added — the nonce stays in the log only).
                 sent_content = record_dispatch(
-                    tool_name, tool_input, outcome.content, outcome.is_error
+                    tool_name, tool_input, content, is_error,
                 )
                 tool_results.append(
                     {
                         "type": "tool_result",
                         "tool_use_id": tu.id,
                         "content": json.dumps(sent_content, default=str),
-                        **({"is_error": True} if outcome.is_error else {}),
+                        **({"is_error": True} if is_error else {}),
                     }
                 )
             messages.append({"role": "user", "content": tool_results})

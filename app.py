@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -30,21 +31,20 @@ from sim_harness.mock_env import (
     BACKING_CRUD,
     BACKING_TEMPLATED,
     CATEGORY_VALIDATION,
-    OUTPUT_DEVIATES,
-    OUTPUT_MATCH,
-    OUTPUT_PARTIAL,
-    OUTPUT_UNDECLARED,
     EntityStore,
     MockToolRegistry,
     _auth_kind,
     classify_output_backing,
     classify_tool_category,
-    correct_credentials,
-    match_declared_output,
     merge_initial_states,
 )
 from sim_harness.pd_map_import import import_pd_files
 from sim_harness.store_cache import save_store_state
+from sim_harness.tool_value_cache import (
+    ToolValueCache,
+    build_tool_value_cache,
+    default_cache_dir,
+)
 from sim_harness.readiness import DIMENSION_WEIGHTS, build_readiness
 from sim_harness.scenario_builder import build_scenarios
 from sim_harness.schema import (
@@ -56,6 +56,7 @@ from sim_harness.schema import (
 )
 from tool_tracing import (
     HALLUCINATED,
+    INVALID,
     ORCHESTRATION_MISS,
     SILENT,
     VERIFIED,
@@ -64,6 +65,7 @@ from tool_tracing import (
     reset_log,
     step_call_statuses,
 )
+from session_cleanup import SessionRegistry, watch_for_tab_close
 
 load_dotenv()
 st.set_page_config(page_title="Agent Simulation Harness", layout="wide")
@@ -80,6 +82,99 @@ for key in ("input_text", "input_file_id", "pd", "scenarios", "runs", "evals", "
             "manual_store", "manual_reg", "manual_ident"):
     SS.setdefault(key, None)
 SS.setdefault("manual_log", [])
+
+# --- the per-tool value cache: the ONE source of expected values in the UI -------
+# Every "expected input/output" this app shows, every manual-form pre-fill, and every manual
+# tool result comes from the JSON files under cache/tool_values/ (written by
+# build_tool_value_cache after scenarios are built) — never from a second, live-derived
+# source. Before that folder exists there are no expected values, and the UI says so.
+_VALUE_CACHE: ToolValueCache | None = None
+
+
+def _value_cache() -> ToolValueCache:
+    """The loaded value cache, read once per Streamlit rerun.
+
+    Streamlit re-executes this module top-to-bottom on every rerun, so the module-global memo
+    naturally scopes to one rerun — a handful of small JSON files read once per interaction
+    rather than once per widget. :func:`_invalidate_value_cache` drops the memo mid-rerun after
+    a rebuild.
+    """
+    global _VALUE_CACHE
+    if _VALUE_CACHE is None:
+        _VALUE_CACHE = ToolValueCache.load(default_cache_dir())
+    return _VALUE_CACHE
+
+
+def _invalidate_value_cache() -> None:
+    """Forget the memo so the next :func:`_value_cache` re-reads the folder.
+
+    Called right after ``build_tool_value_cache`` rewrites the files, so surfaces rendered
+    *below* the build in the same rerun (e.g. the manual sandbox) see the new values instead
+    of the pre-build snapshot.
+    """
+    global _VALUE_CACHE
+    _VALUE_CACHE = None
+
+
+def _cached_credentials(tool_input: dict) -> dict[str, str]:
+    """The credential-ish keys of a RECORDED tool input, keyed by parameter name.
+
+    ``_auth_kind`` is used only to *classify* which keys are credentials (username/password/
+    otp/token) — the values come from the cached input itself, so what's displayed can't drift
+    from what the folder holds.
+    """
+    if not isinstance(tool_input, dict):
+        return {}
+    return {k: str(v) for k, v in tool_input.items() if _auth_kind(k)}
+
+
+# --- delete the recorded values when the last browser tab closes -----------------
+# Recorded values shouldn't outlive the session that produced them. Closing a tab ends a
+# Streamlit session but leaves the server running, so cleanup hangs off session liveness (see
+# session_cleanup): each rerun registers its session id, and a single daemon thread wipes
+# cache/tool_values/ once no registered session has been active for the grace period (long
+# enough that a page refresh, which briefly drops to zero sessions, keeps the cache).
+#
+# Both singletons are @st.cache_resource, which is per-PROCESS and survives reruns — this
+# module's globals do not, since Streamlit re-executes the script top-to-bottom every rerun.
+
+
+@st.cache_resource
+def _session_registry() -> SessionRegistry:
+    """The process-wide set of session ids the watcher checks for liveness."""
+    return SessionRegistry()
+
+
+@st.cache_resource
+def _start_tab_close_cleanup(cache_dir: str) -> threading.Thread:
+    """Start the one watcher thread for this server process (keyed by the cache dir)."""
+    thread = threading.Thread(
+        target=watch_for_tab_close,
+        args=(_session_registry(), cache_dir),
+        name="tool-values-tab-close-cleanup",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def _register_session_for_cleanup() -> None:
+    """Note this rerun's session as live, and make sure the watcher is running.
+
+    A no-op without a script-run context or runtime (bare ``python``/import), where there are no
+    sessions to watch.
+    """
+    from streamlit import runtime
+    from streamlit.runtime.scriptrunner_utils.script_run_context import get_script_run_ctx
+
+    ctx = get_script_run_ctx()
+    if ctx is None or not runtime.exists():
+        return
+    _session_registry().add(ctx.session_id)
+    _start_tab_close_cleanup(str(default_cache_dir()))
+
+
+_register_session_for_cleanup()
 
 
 # --- theme: black & white, Open Sans body + Lora headings -----------------------
@@ -138,7 +233,39 @@ st.markdown(
 )
 
 
+# --- Anthropic client via the Snowflake sfproxy --------------------------------------
+# The harness reaches Claude through a corporate proxy (sfproxy) that authenticates with a
+# Bearer JWT — NOT an sk-ant API key. We wire that proxy config explicitly here so the app
+# does not silently depend on whatever the launching shell happens to export, and so we never
+# send an sk-ant x-api-key (which the proxy rejects with 401 "invalid or expired token").
+# The base URL and any custom headers have sensible defaults but stay env-overridable; the
+# Bearer token is a rotating secret and is only ever read from the environment, never hardcoded.
+_PROXY_BASE_URL = os.environ.get("ANTHROPIC_BASE_URL") or "https://sfproxy.us.cloud.uniphore.com"
+
+
+def _proxy_headers() -> dict[str, str]:
+    """Parse ANTHROPIC_CUSTOM_HEADERS (newline/comma-separated ``Name: Value`` pairs) to a dict."""
+    headers: dict[str, str] = {}
+    for part in re.split(r"[\n,]", os.environ.get("ANTHROPIC_CUSTOM_HEADERS", "")):
+        name, sep, value = part.partition(":")
+        if sep and name.strip():
+            headers[name.strip()] = value.strip()
+    return headers
+
+
+def _proxy_auth_token() -> str | None:
+    """The Bearer token the sfproxy authenticates with (never an sk-ant key)."""
+    return os.environ.get("ANTHROPIC_AUTH_TOKEN") or None
+
+
 def _client() -> llm.LLMClient:
+    """Build the Anthropic client. Prefer the sfproxy (Bearer auth + custom headers); fall back
+    to a direct sk-ant key only when no proxy token is configured (e.g. local dev)."""
+    token = _proxy_auth_token()
+    if token:
+        return llm.get_client(
+            base_url=_PROXY_BASE_URL, auth_token=token, default_headers=_proxy_headers()
+        )
     return llm.get_client(os.environ.get("ANTHROPIC_API_KEY") or None)
 
 
@@ -408,6 +535,7 @@ def _render_trace_detail(sc_label: str, trace) -> None:
 # Per-call verification verdict styling, keyed by tool_tracing status.
 _VERIFY_STATUS_STYLE = {
     VERIFIED: {"label": "Verified", "color": "#1a8a46", "bg": "#edfff4"},
+    INVALID: {"label": "Invalid", "color": "#b5480b", "bg": "#fff2e8"},
     SILENT: {"label": "Silent", "color": "#777777", "bg": "#f4f4f4"},
     ORCHESTRATION_MISS: {"label": "Orchestration miss", "color": "#c07800", "bg": "#fff8ee"},
     HALLUCINATED: {"label": "Hallucinated", "color": "#c03030", "bg": "#fff0f0"},
@@ -421,23 +549,14 @@ _BACKING_STATUS_STYLE = {
     BACKING_CONTROL: {"label": "Built-in", "color": "#999999", "bg": "#f4f4f4"},
 }
 
-# Per-result "does the output match the tool's declared output schema" styling.
-_OUTPUT_STATUS_STYLE = {
-    OUTPUT_MATCH: {"label": "Expected output", "color": "#1a8a46", "bg": "#edfff4"},
-    OUTPUT_PARTIAL: {"label": "Partial output", "color": "#c07800", "bg": "#fff8ee"},
-    OUTPUT_DEVIATES: {"label": "Off-schema output", "color": "#c03030", "bg": "#fff0f0"},
-    OUTPUT_UNDECLARED: {"label": "No declared output", "color": "#999999", "bg": "#f4f4f4"},
-}
-
-
 def _verify_rollup_html(counts: dict) -> str:
     """A one-line legend + per-status counts for a run's tool verification."""
     F = "font-family:'Open Sans',system-ui,sans-serif;"
     chips = []
-    for status in (VERIFIED, SILENT, ORCHESTRATION_MISS, HALLUCINATED):
+    for status in (VERIFIED, INVALID, SILENT, ORCHESTRATION_MISS, HALLUCINATED):
         style = _VERIFY_STATUS_STYLE[status]
         n = counts.get(status, 0)
-        weight = "700" if (n and status in (HALLUCINATED, ORCHESTRATION_MISS)) else "600"
+        weight = "700" if (n and status in (HALLUCINATED, ORCHESTRATION_MISS, INVALID)) else "600"
         chips.append(
             f'<span style="display:inline-block;margin-right:10px;font-size:11px;'
             f'font-weight:{weight};color:{style["color"]};{F}">'
@@ -548,8 +667,11 @@ def _trace_swimlane_html(sc_label: str, trace, pd=None) -> str:
     def status_badge(status: str, nonce: str | None) -> str:
         """A small colored chip stating the per-call verification verdict."""
         style = _VERIFY_STATUS_STYLE[status]
-        title = ("matched a recorded execution" if nonce
-                 else "no matching execution recorded")
+        title = {
+            VERIFIED: "matched a recorded execution that passed its schema validation",
+            INVALID: "executed, but the input/output failed its per-tool schema validation",
+            ORCHESTRATION_MISS: "no matching execution recorded",
+        }.get(status, "matched a recorded execution" if nonce else "no matching execution recorded")
         return (f'<span title="{title}" style="display:inline-block;font-weight:700;'
                 f'font-size:9px;text-transform:uppercase;letter-spacing:0.5px;border-radius:4px;'
                 f'padding:2px 6px;margin-bottom:6px;color:{style["color"]};'
@@ -571,25 +693,6 @@ def _trace_swimlane_html(sc_label: str, trace, pd=None) -> str:
             BACKING_CONTROL: "a built-in control tool, not part of the process definition",
         }
         return (f'<span title="{h(titles[status])}" style="display:inline-block;font-weight:700;'
-                f'font-size:9px;text-transform:uppercase;letter-spacing:0.5px;border-radius:4px;'
-                f'padding:2px 6px;margin:0 0 6px 4px;color:{style["color"]};'
-                f'background:{style["bg"]};border:1px solid {style["color"]}33;{F}">'
-                f'{style["label"]}</span>')
-
-    def output_badge(res_ev) -> str:
-        """A chip stating whether the result matched the tool's declared output schema."""
-        if res_ev is None:
-            return ""
-        verdict = match_declared_output(
-            tool_by_name.get(res_ev.tool_name), res_ev.tool_result, res_ev.is_error
-        )
-        style = _OUTPUT_STATUS_STYLE[verdict.status]
-        if verdict.declared:
-            title = (f"declared output: {', '.join(verdict.declared)}"
-                     + (f" · missing: {', '.join(verdict.missing)}" if verdict.missing else ""))
-        else:
-            title = "the tool declares no output schema (returns_fields), so nothing to check"
-        return (f'<span title="{h(title)}" style="display:inline-block;font-weight:700;'
                 f'font-size:9px;text-transform:uppercase;letter-spacing:0.5px;border-radius:4px;'
                 f'padding:2px 6px;margin:0 0 6px 4px;color:{style["color"]};'
                 f'background:{style["bg"]};border:1px solid {style["color"]}33;{F}">'
@@ -640,7 +743,7 @@ def _trace_swimlane_html(sc_label: str, trace, pd=None) -> str:
             if call_ev is not None and call_idx < len(statuses):
                 s = statuses[call_idx]
                 badge = (status_badge(s["status"], s.get("nonce"))
-                         + backing_badge(res_ev) + output_badge(res_ev) + "<br>")
+                         + backing_badge(res_ev) + "<br>")
                 call_idx += 1
             result_html = badge + result_card(res_ev)
             if res_ev is not None:
@@ -701,8 +804,15 @@ def _render_decisions(pd) -> None:
 
 
 def _render_tools(pd) -> None:
-    """One expander per tool, showing its expected input (parameters) and output (declared
-    result fields) — the schema the agent must call it with, straight from the catalog."""
+    """One expander per tool, showing the concrete expected input/output VALUES recorded for it
+    under ``cache/tool_values/``.
+
+    These are the same bytes the manual sandbox pre-fills and replays, and the same pairs the
+    agent run replays — one source, so the map can't disagree with the folder. A tool with no
+    file yet (scenarios not built, or no scenario references it) has no expected values, and
+    that's what's shown rather than the catalog's declared schema standing in for them.
+    """
+    cache = _value_cache()
     for t in pd.tools:
         binding = ""
         if t.entity:
@@ -722,38 +832,34 @@ def _render_tools(pd) -> None:
                 "Templated": "No backend: returns a synthesized success shaped from its output "
                              "fields (input is not matched against anything).",
             }[category])
-            # A validation tool has ONE correct credential set — show it so callers know what
-            # authenticates (the same values the workflow reveals and the manual form pre-fills).
+            values = cache.values_for(t.name)
+            # A validation tool has ONE correct credential set — read it out of the RECORDED
+            # input so the displayed values are literally the ones that authenticate.
             if category == CATEGORY_VALIDATION:
-                auth = {c: v for c, v in correct_credentials().items()
-                        if any(_auth_kind(p.name) == c for p in t.parameters)}
+                auth = _cached_credentials(cache.first_expected_input(t.name))
                 if auth:
                     st.markdown("**Correct credentials:** "
                                 + ", ".join(f"`{k}` = `{v}`" for k, v in auth.items()))
             if t.description:
                 st.write(t.description)
 
-            st.markdown("**Expected input**")
-            if t.parameters:
-                st.table([
-                    {
-                        "parameter": p.name,
-                        "type": p.type,
-                        "required": "yes" if p.required else "no",
-                        "description": _strip_emojis(p.description) or "",
-                    }
-                    for p in t.parameters
-                ])
-            else:
-                st.caption("No input parameters.")
+            if not values["expected"] and not values["error_handling"]:
+                st.caption("No expected values yet — build the scenarios to generate "
+                           "cache/tool_values/ for this tool.")
+                continue
 
-            st.markdown("**Expected output**")
-            if t.returns_fields:
-                st.table([{"field": f, "type": ty} for f, ty in t.returns_fields.items()])
-            elif t.returns:
-                st.caption(_strip_emojis(t.returns))
-            else:
-                st.caption("No declared output fields.")
+            for call in values["expected"]:
+                st.markdown("**Expected input**")
+                st.json(call.get("input") or {})
+                st.markdown("**Expected output**")
+                st.json(call.get("output"))
+            if values["error_handling"]:
+                st.markdown("**Error handling**")
+                for call in values["error_handling"]:
+                    st.caption("Input")
+                    st.json(call.get("input") or {})
+                    st.caption("Output")
+                    st.json(call.get("output"))
 
 
 def _render_entities(pd) -> None:
@@ -832,10 +938,17 @@ def _render_scenario_detail(pd, sc) -> None:
         seed = ", ".join(f"{len(recs)} {name} record(s)" for name, recs in sc.initial_state.items())
         st.markdown(f"**Seed data.** {seed}.")
     # When the process authenticates, surface the ONE correct credential set: the happy path
-    # authenticates with it; an exception path testing a bad login is read against it. Same
-    # values the workflow reveals and the manual form pre-fills.
-    if any(classify_tool_category(t) == CATEGORY_VALIDATION for t in pd.tools):
-        cred_str = ", ".join(f"`{k}` = `{v}`" for k, v in correct_credentials().items())
+    # authenticates with it; an exception path testing a bad login is read against it. Read out
+    # of the RECORDED expected inputs under cache/tool_values/ — the same values the map shows
+    # and the manual form pre-fills — so there's no second source to drift from. Hidden until
+    # the folder exists.
+    cache = _value_cache()
+    creds: dict[str, str] = {}
+    for t in pd.tools:
+        if classify_tool_category(t) == CATEGORY_VALIDATION:
+            creds.update(_cached_credentials(cache.first_expected_input(t.name)))
+    if creds:
+        cred_str = ", ".join(f"`{k}` = `{v}`" for k, v in creds.items())
         note = ("happy path authenticates with these"
                 if sc.type == "happy_path" else "the one correct login, for reference")
         st.markdown(f"**Correct credentials** ({note}). {cred_str}")
@@ -909,7 +1022,8 @@ def _env_catalog_html(catalog) -> str:
     return f'<div style="max-width:820px;{F}">' + "".join(sections) + "</div>"
 
 
-key_ok = settings.llm_available()
+# Reachable via the sfproxy Bearer token OR a direct sk-ant key (settings.llm_available()).
+key_ok = bool(_proxy_auth_token()) or settings.llm_available()
 
 # --- sidebar: run configuration only (no models, no key) ------------------------
 
@@ -931,8 +1045,9 @@ st.write(
 )
 
 if not key_ok:
-    st.error("No Anthropic API key configured on the backend. Set ANTHROPIC_API_KEY in the "
-             "environment or a .env file, then restart the app.")
+    st.error("No Anthropic credentials on the backend. Set ANTHROPIC_AUTH_TOKEN (the sfproxy "
+             "Bearer token) — or ANTHROPIC_API_KEY for a direct connection — in the environment, "
+             "then restart the app.")
     st.stop()
 
 # --- stage 1: process input -----------------------------------------------------
@@ -983,6 +1098,12 @@ def _build_scenarios_step(pd):
     SS.scenarios = scenarios
     SS.runs = SS.evals = SS.readiness = None
     SS.run_traces_html = SS.run_trace_details = None
+    # Mock the scenarios into the per-tool value cache so agent runs can replay expected
+    # outputs (one JSON file per exercised tool, under cache/tool_values/).
+    build_tool_value_cache(pd, scenarios)
+    # Drop the per-rerun memo so anything rendered below this build (the manual sandbox) reads
+    # the values just written rather than the pre-build snapshot.
+    _invalidate_value_cache()
     return scenarios
 
 
@@ -1070,19 +1191,36 @@ def _run_entire_harness(pd):
     st.success("Full harness run complete — every stage below is populated.")
 
 
-# --- manual tool sandbox (human drives the mock tools, no agent/model) ----------
-# Proves the simulated environment really executes tool calls: the human picks a tool,
-# fills in its inputs, and the SAME MockToolRegistry.dispatch() the agent uses runs it —
-# reads return seeded data, writes mutate the in-memory store, injected faults fire.
+# --- manual tool sandbox (human drives the recorded values, no agent/model) ------
+# The human picks a tool, fills in its inputs, and the call is resolved STRICTLY against
+# cache/tool_values/: an exact recorded expected input replays its recorded output, a recorded
+# error input replays its error, and anything else is a miss. The folder is the only source, so
+# nothing is returned that isn't in it — no live mock dispatch, and hence no store mutation.
+
+
+def _default_text(value: object) -> str:
+    """Render a cached input value as text for a pre-filled widget.
+
+    Recorded inputs aren't all strings — dicts/lists round-trip as JSON (matching the "enter
+    JSON" text areas), everything else stringifies. ``None`` pre-fills as blank so the field
+    is treated as omitted rather than sending the literal "None".
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value)
+    return str(value)
 
 
 def _manual_tool_form(
-    tool_schema: dict, defaults: dict[str, str] | None = None
+    tool_schema: dict, defaults: dict | None = None
 ) -> tuple[dict | None, bool, str | None]:
     """Render inputs for one tool schema inside a form.
 
-    ``defaults`` pre-fills text inputs by parameter name (used to seed a validation tool's
-    credential fields with the run's correct values, so the call authenticates by default).
+    ``defaults`` pre-fills widgets by parameter name from the tool's RECORDED expected input
+    (``cache/tool_values/``), so the offered call is one the cache will actually replay. Values
+    of any JSON type are accepted: booleans drive the checkbox, dicts/lists are dumped into the
+    JSON text areas, everything else is stringified. An absent key leaves the field blank.
 
     Returns ``(payload, submitted, error)``: ``payload`` is the coerced input dict (or None
     if not submitted / invalid), ``submitted`` whether the Call button was pressed, and
@@ -1105,14 +1243,16 @@ def _manual_tool_form(
             help_ = spec.get("description", "")
             wkey = f"manual_{name}_{pname}"
             if ptype == "boolean":
-                raw[pname] = ("bool", st.checkbox(label, help=help_, key=wkey))
+                raw[pname] = ("bool", st.checkbox(
+                    label, value=bool(defaults.get(pname, False)), help=help_, key=wkey))
             elif ptype in ("object", "array"):
                 raw[pname] = ("json", st.text_area(
-                    label, help=(help_ + "  (enter JSON)").strip(), key=wkey,
+                    label, value=_default_text(defaults.get(pname)),
+                    help=(help_ + "  (enter JSON)").strip(), key=wkey,
                     placeholder="{}" if ptype == "object" else "[]"))
             else:
                 raw[pname] = (ptype, st.text_input(
-                    label, value=defaults.get(pname, ""), help=help_, key=wkey))
+                    label, value=_default_text(defaults.get(pname)), help=help_, key=wkey))
         submitted = st.form_submit_button(f"Call {name}", type="primary")
     if not submitted:
         return None, False, None
@@ -1195,10 +1335,11 @@ def _simulation_call_log() -> list[dict]:
 def _manual_tool_sandbox(pd) -> None:
     st.subheader("Try the tools yourself (manual tool calling)")
     st.caption(
-        "Drive the mock environment by hand — no agent, no model. Pick a tool, fill in its "
-        "inputs, and click Call: this runs the *same* dispatch the agent uses, so reads return "
-        "seeded data, writes mutate the in-memory store, and injected faults fire. It proves the "
-        "simulation genuinely executes tool calls rather than just narrating them."
+        "Drive the recorded values by hand — no agent, no model. Pick a tool and click Call: "
+        "the input is matched against that tool's file under cache/tool_values/, and its "
+        "recorded output is replayed. Only recorded inputs resolve — edit a field and the call "
+        "reports a miss, which is how you see exactly what the simulation does and doesn't "
+        "have a value for. (Nothing is dispatched live, so manual calls don't mutate the store.)"
     )
 
     scns = SS.scenarios or []
@@ -1234,37 +1375,49 @@ def _manual_tool_sandbox(pd) -> None:
         tool_name = st.selectbox("Tool", list(schemas), key="manual_tool_name")
         # Denote the selected tool's category / entity / operation right under the picker.
         sel_tool = next((t for t in pd.tools if t.name == tool_name), None)
-        cred_defaults: dict[str, str] = {}
         if sel_tool is not None:
             category = classify_tool_category(sel_tool)
             st.markdown(
                 f"**Category:** {category}  ·  **Entity:** {sel_tool.entity or '—'}  ·  "
                 f"**Operation:** {sel_tool.operation or '—'}"
             )
-            # A validation tool only authenticates the one correct credential set — pre-fill it
-            # so the call flows through, and show it so a manual user knows the right values
-            # (edit any field to test a wrong-credential failure).
-            if category == CATEGORY_VALIDATION:
-                cred_defaults = reg.credential_defaults(tool_name)
-                if cred_defaults:
-                    cred_str = ", ".join(f"{k} = `{v}`" for k, v in cred_defaults.items())
-                    st.caption(f"Correct credentials (pre-filled): {cred_str}. "
-                               "Change any field to test a failure.")
-        payload, submitted, err = _manual_tool_form(schemas[tool_name], defaults=cred_defaults)
+        # Pre-fill from the tool's RECORDED expected input, so the offered call is one the cache
+        # will replay. No file yet (scenarios not built, or no scenario references this tool)
+        # means no recorded values — the form stays blank rather than inventing any.
+        cache = _value_cache()
+        recorded_input = cache.first_expected_input(tool_name)
+        if recorded_input:
+            shown = ", ".join(f"{k} = `{v}`" for k, v in recorded_input.items())
+            st.caption(f"Pre-filled with the recorded expected input: {shown or '(no arguments)'}. "
+                       "Change any field to see a miss.")
+        else:
+            st.info("No recorded values for this tool yet — build the scenarios first to "
+                    "generate cache/tool_values/.")
+        payload, submitted, err = _manual_tool_form(
+            schemas[tool_name], defaults=recorded_input)
         if submitted and err:
             st.error(err)
         elif submitted:
-            outcome = reg.dispatch(tool_name, payload)
-            # Route through the SAME tracing the agent loop uses (agent_runner) so the
-            # recorded output is byte-identical to what the agent receives for this input —
-            # including the ``_trace_nonce`` the agent path stamps on. Logging raw
-            # ``outcome.content`` here dropped that field, so the manual result diverged from
-            # the agent's for the same call.
-            sent_content = record_dispatch(
-                tool_name, payload, outcome.content, outcome.is_error)
-            SS.manual_log.insert(0, {
-                "tool": tool_name, "input": payload,
-                "output": sent_content, "is_error": outcome.is_error})
+            # Resolve STRICTLY against cache/tool_values/: the recorded expected input replays
+            # its output, a recorded error input replays its error, and nothing else resolves.
+            # No fallback to reg.dispatch() — the folder is the only source of values here.
+            hit = cache.match_expected(tool_name, payload) or cache.match_error(
+                tool_name, payload)
+            if hit is None:
+                st.warning(
+                    f"No recorded value for `{tool_name}` with this input — nothing in "
+                    f"cache/tool_values/ matches it, so there's nothing to replay. Use the "
+                    f"pre-filled expected input, or build the scenarios to record more calls."
+                )
+            else:
+                # Route through the SAME tracing the agent loop uses (agent_runner) so the
+                # recorded output is byte-identical to what the agent receives for this input —
+                # including the ``_trace_nonce`` the agent path stamps on.
+                sent_content = record_dispatch(
+                    tool_name, payload, hit.output, hit.is_error)
+                SS.manual_log.insert(0, {
+                    "tool": tool_name, "input": payload,
+                    "output": sent_content, "is_error": hit.is_error})
         if st.button("Reset environment", key="manual_reset",
                      help="Rebuild the store from the seed data and clear the call history."):
             _new_manual_env(pd, scenario)
@@ -1349,7 +1502,8 @@ if pd is not None:
     # which can't live inside another expander — so it gets its own column section.
     with c1:
         st.markdown("**Tools**")
-        st.caption("Expand a tool to see its expected input and output.")
+        st.caption("Expand a tool to see the expected input/output values recorded for it "
+                   "under cache/tool_values/ (built with the scenarios).")
         _render_tools(pd)
 
     st.divider()

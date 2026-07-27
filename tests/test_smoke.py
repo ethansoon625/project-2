@@ -18,15 +18,10 @@ from sim_harness.mock_env import (
     BACKING_CONTROL,
     BACKING_CRUD,
     BACKING_TEMPLATED,
-    OUTPUT_DEVIATES,
-    OUTPUT_MATCH,
-    OUTPUT_PARTIAL,
-    OUTPUT_UNDECLARED,
     EntityStore,
     MockToolRegistry,
     classify_output_backing,
     correct_credentials,
-    match_declared_output,
     merge_initial_states,
 )
 from sim_harness.readiness import build_readiness
@@ -521,34 +516,7 @@ def test_trace_event_origin_denotes_decision_vs_result():
         assert TraceEvent.model_validate(ev.model_dump()).origin == origin
 
 
-# --- declared-output conformance (drives the per-result UI badge) ---------------
-
-def test_match_declared_output_flags_expected_partial_and_off_schema():
-    """Each tool result is judged against the tool's declared `returns_fields` so the UI can
-    badge it. Fields may be nested (CRUD wraps the record), an error can't be 'expected', and a
-    tool with no declared output schema is simply unjudgeable."""
-    auth = Tool(name="Authenticate", description="",
-                returns_fields={"authenticated": "boolean", "session_token": "string"})
-    # Templated output carries every declared field -> Expected.
-    full = match_declared_output(auth, {"authenticated": True, "session_token": "T-1", "status": "ok"})
-    assert full.status == OUTPUT_MATCH and full.missing == []
-    # Only one declared field present -> Partial.
-    partial = match_declared_output(auth, {"authenticated": True, "status": "ok"})
-    assert partial.status == OUTPUT_PARTIAL and partial.missing == ["session_token"]
-    # None present -> Off-schema.
-    assert match_declared_output(auth, {"status": "ok"}).status == OUTPUT_DEVIATES
-    # A declared field nested inside a wrapped CRUD payload still counts as present.
-    rec = Tool(name="CreateThing", description="", entity="Thing", operation="create",
-               returns_fields={"thing_id": "string"})
-    wrapped = match_declared_output(rec, {"status": "created", "record": {"thing_id": "T-1"}})
-    assert wrapped.status == OUTPUT_MATCH
-    # An error result can never fulfill a success-shaped declared output.
-    assert match_declared_output(auth, {"error": "boom"}, is_error=True).status == OUTPUT_DEVIATES
-    # No declared output schema -> nothing to check.
-    bare = Tool(name="DoThing", description="")
-    assert match_declared_output(bare, {"status": "ok"}).status == OUTPUT_UNDECLARED
-    assert match_declared_output(None, {"status": "ok"}).status == OUTPUT_UNDECLARED
-
+# --- per-tool value modules: the mock's recorded input/output values ------------
 
 def test_classify_output_backing_crud_vs_templated():
     """The UI 'backing' badge distinguishes store-backed CRUD (grounded, reproducible) from a
@@ -684,11 +652,9 @@ def test_lookup_output_honors_declared_collection_field():
 
     arr = reg.dispatch("SearchRecs", {})
     assert "result" not in arr.content and len(arr.content["records"]) == 2
-    assert match_declared_output(array_tool, arr.content).status == OUTPUT_MATCH
 
     obj = reg.dispatch("GetRec", {"id": "R-1"})
     assert obj.content["detail"] == {"id": "R-1", "name": "a"}  # single record, not a list
-    assert match_declared_output(obj_tool, obj.content).status == OUTPUT_MATCH
 
     # No single-collection declaration -> the generic `result` envelope is retained.
     plain = reg.dispatch("ListRecs", {})
@@ -697,7 +663,6 @@ def test_lookup_output_honors_declared_collection_field():
     # An empty read still conforms: the declared field is present but empty.
     empty = reg.dispatch("SearchRecs", {"id": "NOPE"})
     assert empty.content["records"] == []
-    assert match_declared_output(array_tool, empty.content).status == OUTPUT_MATCH
 
 
 def test_merge_initial_states_seeds_manual_sandbox_from_all_scenarios():

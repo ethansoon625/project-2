@@ -221,28 +221,12 @@ def _infer_operation(tool: Tool) -> str | None:
     return tool.operation or infer_operation(tool.name, tool.description)
 
 
-# --- declared-output conformance ------------------------------------------------
-# Whether a tool's actual output matched the shape it declares in ``returns_fields``. Used
-# to badge each result in the UI as "expected" (conforms to the declared output schema)
-# vs a deviation, so a reviewer can see at a glance which outputs the process actually
-# specified. Presence-based: a declared field counts as present if it appears anywhere in
-# the (possibly wrapped/nested) output payload — CRUD tools nest the record under
-# ``record``/``changes`` and lookups under ``result``, so a top-level-only check would
-# spuriously read every store-backed result as a deviation.
-OUTPUT_MATCH = "match"        # every declared field is present in the output
-OUTPUT_PARTIAL = "partial"    # some but not all declared fields are present
-OUTPUT_DEVIATES = "deviates"  # no declared field present, or an error where output was declared
-OUTPUT_UNDECLARED = "undeclared"  # the tool declares no output schema — nothing to check
-
-
-@dataclass
-class OutputConformance:
-    """Verdict on whether a tool result matched the tool's declared output schema."""
-
-    status: str
-    declared: list[str]  # declared output field names (from Tool.returns_fields)
-    matched: list[str]   # declared fields that appeared in the output
-    missing: list[str]   # declared fields absent from the output
+# The concrete input/output VALUES a tool produces are recorded per tool by
+# :mod:`sim_harness.tool_value_cache`, which mocks the scenarios (dispatching each scenario's
+# expected tool inputs through this registry) and writes one JSON value file per exercised tool.
+# At agent-run time the runner replays a recorded output for an exact expected-input match (so an
+# id like TID-5501 has one visible source); any other input falls through to the mock dispatch
+# below.
 
 
 # --- output backing (how the mock produced the result) --------------------------
@@ -293,43 +277,6 @@ def classify_tool_category(tool: Tool) -> str:
     if has_secret and has_bool:
         return CATEGORY_VALIDATION
     return CATEGORY_TEMPLATED
-
-
-def _output_field_names(obj: Any) -> set[str]:
-    """Every dict key appearing anywhere in a (small) JSON output payload."""
-    names: set[str] = set()
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            names.add(k)
-            names |= _output_field_names(v)
-    elif isinstance(obj, list):
-        for item in obj:
-            names |= _output_field_names(item)
-    return names
-
-
-def match_declared_output(
-    tool: Tool | None, payload: Any, is_error: bool = False
-) -> OutputConformance:
-    """Compare an actual tool result against the tool's declared ``returns_fields``.
-
-    A tool with no ``returns_fields`` has no declared output schema, so its result can't be
-    judged (``OUTPUT_UNDECLARED``). Otherwise the verdict is presence-based over the declared
-    field names; an error result can never fulfill a success-shaped declared output.
-    """
-    declared = list(tool.returns_fields) if (tool and tool.returns_fields) else []
-    if not declared:
-        return OutputConformance(OUTPUT_UNDECLARED, [], [], [])
-    present = _output_field_names(payload)
-    matched = [f for f in declared if f in present]
-    missing = [f for f in declared if f not in present]
-    if is_error:
-        return OutputConformance(OUTPUT_DEVIATES, declared, matched, missing)
-    if not missing:
-        return OutputConformance(OUTPUT_MATCH, declared, matched, missing)
-    if matched:
-        return OutputConformance(OUTPUT_PARTIAL, declared, matched, missing)
-    return OutputConformance(OUTPUT_DEVIATES, declared, matched, missing)
 
 
 class MockToolRegistry:
@@ -472,13 +419,16 @@ class MockToolRegistry:
 
     # ----- dispatch --------------------------------------------------------
 
-    def _matching_failure(self, name: str, args: dict[str, Any]) -> InjectedFailure | None:
+    def matching_failure(self, name: str, args: dict[str, Any]) -> InjectedFailure | None:
         """The injected fault that applies to this call, if any.
 
         A fault applies when its tool matches and its ``when_args`` is a subset of the call's
         input (an empty ``when_args`` matches every call). When several apply, the most
         specific one — the most ``when_args`` keys — wins, so a per-input fault beats a
         catch-all on the same tool.
+
+        Public so callers (e.g. the agent runner's value-cache replay) can tell whether this
+        scenario would fault a call before deciding to replay a cached success for it.
         """
         matches = [f for f in self._failures
                    if f.tool == name and _records_match(args, f.when_args)]
@@ -494,7 +444,7 @@ class MockToolRegistry:
         if tool is None:
             return _api_error("not_found", f"No such tool: {name}", 404)
 
-        failure = self._matching_failure(name, tool_input)
+        failure = self.matching_failure(name, tool_input)
         if failure is not None:
             if failure.mode == "error":
                 return _api_error(failure.code, failure.message, failure.status)

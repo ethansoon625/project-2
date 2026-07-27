@@ -24,11 +24,33 @@ class LLMClient(Protocol):
     messages: MessagesAPI
 
 
-def get_client(api_key: str | None = None) -> "LLMClient":
-    """Construct a real Anthropic client (lazy import so offline use needs no SDK key)."""
+def get_client(
+    api_key: str | None = None,
+    *,
+    base_url: str | None = None,
+    auth_token: str | None = None,
+    default_headers: dict[str, str] | None = None,
+) -> "LLMClient":
+    """Construct a real Anthropic client (lazy import so offline use needs no SDK key).
+
+    Supports a proxy/gateway that authenticates with a **Bearer token** instead of an
+    ``sk-ant`` API key: pass ``base_url`` + ``auth_token`` (+ optional ``default_headers``).
+    When an ``auth_token`` is supplied the ``api_key`` is deliberately NOT sent, so the SDK
+    uses ``Authorization: Bearer`` rather than an ``x-api-key`` header (which such proxies
+    reject with 401). With no arguments the SDK falls back to its own env-var resolution.
+    """
     import anthropic
 
-    return anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+    kwargs: dict[str, Any] = {}
+    if base_url:
+        kwargs["base_url"] = base_url
+    if default_headers:
+        kwargs["default_headers"] = default_headers
+    if auth_token:
+        kwargs["auth_token"] = auth_token  # Bearer auth; do not also send api_key
+    elif api_key:
+        kwargs["api_key"] = api_key
+    return anthropic.Anthropic(**kwargs)
 
 
 def cached_system(text: str) -> list[dict[str, Any]]:

@@ -5,8 +5,7 @@ discovered business process — and whether that process is ready for automation
 
 You provide a Process Discovery export as JSON — a `process_definition.json` workflow
 graph together with a `global_catalog.json` that defines its tools and entities (required
-session input; an example lives in `examples/global_catalog.json`), optionally with a mined
-`all_map.json`. The harness:
+session input), optionally with a mined `all_map.json`. The harness:
 
 1. **Imports the normalized Process Discovery (PD) output** from the uploaded JSON — a
    process map of ordered steps, decision points, tools, entities (with sample records),

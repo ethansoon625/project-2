@@ -1,6 +1,7 @@
 from tests.fakes import FakeClient, tool_response, text_response
 from sim_harness.agent_runner import run_scenario
 from tool_tracing import (
+    INVALID,
     ORCHESTRATION_MISS,
     VERIFIED,
     reconcile_steps,
@@ -22,9 +23,9 @@ def _assistant(text, *tool_uses):
     return {"role": "assistant", "content": content}
 
 
-def _logged(name, args, nonce, *, call_id="c", status="success"):
+def _logged(name, args, nonce, *, call_id="c", status="success", valid=None):
     return {"name": name, "args": args, "nonce": nonce, "call_id": call_id,
-            "timestamp": 0.0, "status": status, "result": {}}
+            "timestamp": 0.0, "status": status, "result": {}, "valid": valid}
 
 
 def test_tracing_captures_and_reconciles(pd):
@@ -93,6 +94,28 @@ def test_verified_when_emitted_call_executed():
     statuses = step_call_statuses(api, log, "")
     assert [(s["tool"], s["status"]) for s in statuses] == [("lookup_order", VERIFIED)]
     assert reconcile_summary(api, log, "")["counts"][VERIFIED] == 1
+
+
+def test_invalid_when_executed_but_failed_schema_validation():
+    """A call that executed (matched by name+args) but whose log entry recorded valid=False
+    (failed its per-tool JSON schema-module validation) -> INVALID, not VERIFIED."""
+    api = [_assistant("Looking up.", {"id": "t1", "name": "lookup_order",
+                                      "input": {"order_id": "ORD-1"}})]
+    log = [_logged("lookup_order", {"order_id": "ORD-1"}, "NONCE-A", valid=False)]
+
+    statuses = step_call_statuses(api, log, "")
+    assert [(s["tool"], s["status"], s["valid"]) for s in statuses] == [
+        ("lookup_order", INVALID, False)]
+    counts = reconcile_summary(api, log, "")["counts"]
+    assert counts[INVALID] == 1 and counts[VERIFIED] == 0
+
+
+def test_valid_none_stays_verified():
+    """A matched execution with no output schema to judge (valid=None) stays VERIFIED."""
+    api = [_assistant("Looking up.", {"id": "t1", "name": "lookup_order",
+                                      "input": {"order_id": "ORD-1"}})]
+    log = [_logged("lookup_order", {"order_id": "ORD-1"}, "NONCE-A", valid=None)]
+    assert step_call_statuses(api, log, "")[0]["status"] == VERIFIED
 
 
 def test_orchestration_miss_when_emitted_but_not_executed():

@@ -14,7 +14,8 @@ running. To distinguish real execution from hallucination we:
   4. Check grounding of the final answer (check_grounding).
   5. Roll those up into grounding_rate and hallucination_rate.
   6. Reconcile per agent step (reconcile_steps / verify_step), classifying each
-     call as VERIFIED / HALLUCINATED / ORCHESTRATION_MISS / SILENT.
+     call as VERIFIED / INVALID / HALLUCINATED / ORCHESTRATION_MISS / SILENT. A call that
+     executed but failed its per-tool JSON-schema-module validation is INVALID (not VERIFIED).
 
 Stdlib only. ``TOOL_CALL_LOG`` is resettable between scenarios via reset_log().
 """
@@ -128,6 +129,7 @@ def record_dispatch(
     args: dict[str, Any],
     content: Any,
     is_error: bool,
+    valid: bool | None = None,
 ) -> Any:
     """Log one already-completed mock-tool dispatch and return nonce-stamped content.
 
@@ -142,6 +144,11 @@ def record_dispatch(
     - returns the content UNCHANGED — no harness fields (``_trace_nonce`` …) are added, so
       the result the agent sees reads exactly like a real API response. Verification is done
       by name+args reconciliation against the log, not by the agent echoing a nonce.
+
+    ``valid`` is the per-tool JSON-schema-module verdict for this call (True/False, or None
+    when the tool declares no output schema to judge). It is stored on the log entry so
+    reconciliation can gate VERIFIED on it — an executed call that failed validation is
+    reported as ``INVALID`` rather than ``VERIFIED``.
     """
     call_id = str(uuid.uuid4())
     nonce = _new_nonce()
@@ -158,6 +165,7 @@ def record_dispatch(
             "status": "error" if is_error else "success",
             "nonce": nonce,
             "error": error_msg,
+            "valid": valid,
         }
     )
     return content
@@ -367,6 +375,9 @@ VERIFIED = "VERIFIED"
 HALLUCINATED = "HALLUCINATED"
 ORCHESTRATION_MISS = "ORCHESTRATION_MISS"
 SILENT = "SILENT"
+# An emitted call that DID execute (matched by name+args) but whose input/output failed its
+# per-tool JSON-schema-module validation — so it is not counted as fully VERIFIED.
+INVALID = "INVALID"
 
 
 def _assistant_narrative(api_messages: list[dict[str, Any]], final_text: str = "") -> str:
@@ -449,9 +460,11 @@ def reconcile_steps(
                 None,
             )
             matched_nonce = None
+            matched_valid: bool | None = None
             if idx is not None:
                 entry = remaining.pop(idx)
                 matched_nonce = entry.get("nonce")
+                matched_valid = entry.get("valid")
                 executed_calls.append({
                     "tool": entry["name"],
                     "args": entry["args"],
@@ -459,6 +472,7 @@ def reconcile_steps(
                     "nonce": matched_nonce,
                     "ts": entry.get("timestamp"),
                     "status": entry.get("status"),
+                    "valid": matched_valid,
                 })
                 if _nonce_in_text(narrative, matched_nonce):
                     claimed_results.append({
@@ -471,6 +485,7 @@ def reconcile_steps(
                 "args": args,
                 "tool_use_id": b.get("id"),
                 "_matched_nonce": matched_nonce,
+                "_matched_valid": matched_valid,
             })
 
         steps.append({
@@ -500,23 +515,51 @@ def reconcile_steps(
     return steps
 
 
+def _emitted_status(e: dict[str, Any]) -> str:
+    """The reconciliation status for one emitted tool call.
+
+    ORCHESTRATION_MISS when no matching execution was recorded; INVALID when it executed but
+    failed its per-tool JSON-schema-module validation (``_matched_valid is False``); VERIFIED
+    otherwise (a matched execution that passed validation, or had no output schema to judge).
+    """
+    if e.get("_matched_nonce") is None:
+        return ORCHESTRATION_MISS
+    if e.get("_matched_valid") is False:
+        return INVALID
+    return VERIFIED
+
+
 def verify_step(step: dict[str, Any]) -> list[dict[str, Any]]:
     """Apply the verification rules to one reconciliation object.
 
     Verification is by reconciliation: an emitted tool_use block is VERIFIED when a matching
-    execution (same tool name + arguments) was recorded, and ORCHESTRATION_MISS when the model
-    dispatched a call the harness never ran. Returns a finding per emitted call, each
-    ``{status, headline, explanation, decisive_evidence}``.
+    execution (same tool name + arguments) was recorded AND that execution passed its per-tool
+    schema validation; INVALID when it executed but the input/output did not conform; and
+    ORCHESTRATION_MISS when the model dispatched a call the harness never ran. Returns a finding
+    per emitted call, each ``{status, headline, explanation, decisive_evidence}``.
     """
     findings: list[dict[str, Any]] = []
     for e in step["emitted_tool_calls"]:
-        if e.get("_matched_nonce") is not None:
+        status = _emitted_status(e)
+        if status == VERIFIED:
             findings.append({
                 "status": VERIFIED,
                 "headline": f"{e['tool']} executed as dispatched.",
                 "explanation": (
-                    f"The model emitted a {e['tool']} call and a matching execution "
-                    "(same name and arguments) was recorded."
+                    f"The model emitted a {e['tool']} call, a matching execution "
+                    "(same name and arguments) was recorded, and it conformed to the tool's "
+                    "schema module."
+                ),
+                "decisive_evidence": None,
+            })
+        elif status == INVALID:
+            findings.append({
+                "status": INVALID,
+                "headline": f"{e['tool']} executed but did not conform to its schema.",
+                "explanation": (
+                    f"The model emitted a {e['tool']} call and a matching execution was "
+                    "recorded, but its input/output failed validation against the tool's "
+                    "per-tool JSON schema module."
                 ),
                 "decisive_evidence": None,
             })
@@ -534,7 +577,7 @@ def verify_step(step: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # Worst-first ordering so a step's headline badge reflects its most serious issue.
-_STATUS_SEVERITY = {HALLUCINATED: 0, ORCHESTRATION_MISS: 1, SILENT: 2, VERIFIED: 3}
+_STATUS_SEVERITY = {HALLUCINATED: 0, INVALID: 1, ORCHESTRATION_MISS: 2, SILENT: 3, VERIFIED: 4}
 
 
 def step_call_statuses(
@@ -544,8 +587,9 @@ def step_call_statuses(
 ) -> list[dict[str, Any]]:
     """One status per emitted tool call, in dispatch order — aligned to trace tool_call events.
 
-    Each entry is ``{tool, status, nonce}``. Status is by reconciliation: VERIFIED when the
-    emitted call matched a recorded execution (name + args), ORCHESTRATION_MISS otherwise.
+    Each entry is ``{tool, status, nonce, valid}``. Status is by reconciliation: VERIFIED when
+    the emitted call matched a recorded execution (name + args) that passed schema validation,
+    INVALID when it executed but failed validation, ORCHESTRATION_MISS when it never executed.
     Orphan executions (no emitted block) have no tool_call event, so they are not included
     here; they surface in :func:`reconcile_summary`.
     """
@@ -553,9 +597,12 @@ def step_call_statuses(
     out: list[dict[str, Any]] = []
     for step in steps:
         for e in step["emitted_tool_calls"]:
-            n = e.get("_matched_nonce")
-            status = VERIFIED if n is not None else ORCHESTRATION_MISS
-            out.append({"tool": e["tool"], "status": status, "nonce": n})
+            out.append({
+                "tool": e["tool"],
+                "status": _emitted_status(e),
+                "nonce": e.get("_matched_nonce"),
+                "valid": e.get("_matched_valid"),
+            })
     return out
 
 
@@ -566,7 +613,7 @@ def reconcile_summary(
 ) -> dict[str, Any]:
     """Per-run rollup of the per-step findings: status counts + the flat findings list."""
     steps = reconcile_steps(api_messages, tool_trace_log, final_text)
-    counts = {VERIFIED: 0, HALLUCINATED: 0, ORCHESTRATION_MISS: 0, SILENT: 0}
+    counts = {VERIFIED: 0, INVALID: 0, HALLUCINATED: 0, ORCHESTRATION_MISS: 0, SILENT: 0}
     findings: list[dict[str, Any]] = []
     for s in steps:
         for f in verify_step(s):

@@ -348,6 +348,11 @@ class TraceEvent(_Base):
     tool_input: dict[str, Any] | None = None
     tool_result: Any = None
     is_error: bool = False
+    # Deprecated / inert: these held the per-tool schema-validation verdict, which was dropped
+    # when the tool modules became a value cache (sim_harness.tool_value_cache). The fields are
+    # retained so previously persisted traces still round-trip, but nothing populates them now.
+    output_valid: bool | None = None
+    output_valid_status: str = ""
 
     @computed_field  # serialized with the event, so the origin is traceable in exported traces
     @property

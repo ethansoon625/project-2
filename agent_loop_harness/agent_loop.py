@@ -1,10 +1,11 @@
 """Drive a multi-turn Claude tool-use loop against the sim_harness mock environment.
 
-    python agent_loop.py        # runs the sample task below
+    python agent_loop.py <global_catalog.json>   # runs the sample task below
 
 No bespoke loader or mock executor — this reuses the real sim_harness pieces:
-  * tools come from examples/global_catalog.json (an example catalog),
-    parsed into a ProcessDefinition with the existing pd_map_import helpers;
+  * tools come from a global_catalog.json passed on the command line (the tool set is a
+    required input — nothing is bundled), parsed into a ProcessDefinition with the existing
+    pd_map_import helpers;
   * tool calls are executed by sim_harness.mock_env.MockToolRegistry — deterministic
     CRUD against an EntityStore plus the built-in control tools — the same dispatch the
     full harness uses.
@@ -27,27 +28,24 @@ sys.path.insert(0, str(_ROOT))
 from sim_harness.mock_env import EntityStore, MockToolRegistry
 from sim_harness.pd_map_import import catalog_to_pd
 
-CATALOG = _ROOT / "examples" / "global_catalog.json"
-
-# You specified `claude-opus-4-6` (valid, active). Latest / most capable Opus is
-# `claude-opus-4-8` — change this one line to switch.
+# Latest / most capable Opus is `claude-opus-4-8` — change this one line to switch.
 MODEL = "claude-opus-4-8"
 MAX_TOKENS = 2048
 MAX_TURNS = 10
 
 
-def build_registry() -> MockToolRegistry:
-    """Turn the global catalog into a MockToolRegistry (tools + entities; no steps needed)."""
-    pd = catalog_to_pd(json.loads(CATALOG.read_text()))
+def build_registry(catalog_path: Path) -> MockToolRegistry:
+    """Turn a global_catalog.json into a MockToolRegistry (tools + entities; no steps needed)."""
+    pd = catalog_to_pd(json.loads(catalog_path.read_text()))
     return MockToolRegistry(pd, EntityStore(pd))
 
 
-def run(task: str) -> None:
+def run(task: str, catalog_path: Path) -> None:
     if not os.environ.get("ANTHROPIC_API_KEY"):
         sys.exit("ANTHROPIC_API_KEY is not set. Export it and re-run.")
 
     client = anthropic.Anthropic()        # reads ANTHROPIC_API_KEY from the env
-    registry = build_registry()
+    registry = build_registry(catalog_path)
     tools = registry.anthropic_tools()    # each business tool as its own function
     messages: list[dict] = [{"role": "user", "content": task}]
     call_log: list[dict] = []             # (turn, tool, input, output) per call
@@ -118,9 +116,14 @@ def _print_call_log(call_log: list[dict]) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("Usage: python agent_loop.py <global_catalog.json>")
+    catalog_path = Path(sys.argv[1])
+    if not catalog_path.is_file():
+        sys.exit(f"Catalog not found: {catalog_path}")
     sample_task = (
         "A merchant says their POS terminal is offline. Authenticate, look up the "
         "merchant and their terminal, check recent transaction history, and open a "
         "support ticket summarizing the issue."
     )
-    run(sample_task)
+    run(sample_task, catalog_path)
