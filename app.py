@@ -901,7 +901,7 @@ def _humanize_result(result, is_error: bool) -> str:
         if "result" in result and isinstance(result["result"], list):
             rows = result["result"]
             if not rows:
-                return result.get("note") or "found no matching records"
+                return "found no matching records"
             return f"returned {len(rows)} record(s)"
         status = result.get("status")
         if status == "created":
@@ -911,7 +911,7 @@ def _humanize_result(result, is_error: bool) -> str:
         if status == "deleted":
             return f"deleted {result.get('matched', 0)} {result.get('entity', 'record')}(s)"
         if status == "ok":
-            return result.get("note") or "completed"
+            return "completed"
     return str(result)
 
 

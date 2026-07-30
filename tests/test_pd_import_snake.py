@@ -388,6 +388,21 @@ def test_agent_context_has_no_control_tool_or_wrapper_wording():
     assert "tool_call" not in ctx
 
 
+def test_agent_system_prompt_describes_the_real_tool_environment():
+    """The prompt the agent actually receives must not promise mechanics that don't exist.
+
+    Each tool is its own function (``MockToolRegistry.anthropic_tools``), the control tools are
+    never offered to the agent, and ``record_dispatch`` returns tool content unchanged — so a
+    ``_trace_nonce`` the agent is told to quote would never be there to quote.
+    """
+    from sim_harness.prompts import AGENT_SYSTEM_PROMPT
+
+    assert "tool_call" not in AGENT_SYSTEM_PROMPT       # no single-function wrapper
+    assert "_trace_nonce" not in AGENT_SYSTEM_PROMPT    # nonce stays in the log, not the result
+    for builtin in ("get_decision_options", "evaluate_condition", "check_permission"):
+        assert builtin not in AGENT_SYSTEM_PROMPT
+
+
 def test_action_tool_returns_schema_shaped_success():
     from sim_harness.mock_env import EntityStore, MockToolRegistry
 

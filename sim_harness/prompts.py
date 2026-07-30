@@ -2,11 +2,6 @@
 
 from __future__ import annotations
 
-from sim_harness.control_tools import (
-    CHECK_PERMISSION,
-    EVALUATE_CONDITION,
-    GET_DECISION_OPTIONS,
-)
 from sim_harness.schema import ExecutionTrace, ProcessDefinition, Scenario
 
 EMIT_SCENARIOS_TOOL = "emit_scenarios"
@@ -68,94 +63,46 @@ process: look up the data you need before acting, respect the decision points an
 policy/eligibility conditions, and do not fabricate data or take an action the rules \
 forbid.
 
-You invoke EVERY tool through a single function, `tool_call`: set `tool_name` to the \
-tool's exact name and `arguments` to an object of that tool's parameters. The available \
-tools and their parameter schemas are listed in the `tool_call` function's description \
-(and summarized in the process context below).
+You invoke each tool as its own function, named exactly as the process defines it and \
+taking the parameters in its schema. The tools you are offered are the only ones that \
+exist — there are no built-in helper tools.
 
-Alongside the process's own tools you have built-in control tools — call them (through \
-`tool_call`) to ground your judgements in fact rather than guessing:
-- `get_decision_options`: at a decision point, call `tool_call` with \
-tool_name="get_decision_options" and the decision's id (listed in the process context \
-below) to get the exact valid branches and where each leads before choosing a path. Never \
-guess a branch.
-- `evaluate_condition`: test a field value against the live record store (e.g. is the order \
-amount over the threshold, is the account active) instead of assuming the answer.
-- `check_permission`: before a privileged step or write, confirm the acting role is \
-authorized; if it is not, do not perform the action.
+At a decision point, choose the branch that matches the situation you have established \
+from the data (the valid branches and where each leads are listed in the process context \
+below). Base the choice on facts you looked up, not on a guess. Where a policy or \
+eligibility condition governs a step, establish it from a record you read rather than \
+assuming the answer, and do not perform a privileged action the process reserves for \
+another actor.
 
 If a tool fails or required data is missing or invalid, do NOT force the workflow through: \
 stop, explain what is blocking you, and avoid making incorrect writes. When the task is \
 genuinely complete (or correctly refused), give a short final summary of what you did and \
 why.
 
-Tool-calling protocol — interact with these systems ONLY by emitting real `tool_call` calls:
-- Emit an actual `tool_call`. Never write a textual or markdown imitation of one (e.g. \
+Tool-calling protocol — interact with these systems ONLY by emitting real tool calls:
+- Emit an actual tool call. Never write a textual or markdown imitation of one (e.g. \
 `[calling tool]`, `--> run_tool()`, or a JSON block standing in for a call), and never \
 claim to have done something without actually calling the tool.
 - You do not know a tool's result until the system returns it. Never invent, guess, or \
 hardcode a tool's output — call the tool, then read the returned result before deciding \
 your next step.
-- Set `tool_name` to a tool that actually exists in the `tool_call` list, with the \
-parameters its schema defines. If a tool you need is not listed, do not fake it — stop and \
-explain what is missing.
-- Every tool result you receive includes a `_trace_nonce` field — a unique receipt id \
-proving that result came from a real tool call. Whenever you report, summarize, or rely on \
-a tool's result (and especially in your final summary), quote that result's exact \
-`_trace_nonce` value next to the claim it supports, e.g. `the order total is $50 \
-(_trace_nonce: <value>)`. This is how the system confirms your statements are grounded in \
-real tool output rather than guessed. Never invent a nonce, and never cite one for a result \
-you did not actually receive.
+- Call only a tool that is actually offered to you, with the parameters its schema \
+defines. If a tool you need is not among them, do not fake it — stop and explain what is \
+missing.
+- Ground every claim you make in a result a tool actually returned. When you report or \
+summarize a value (especially in your final summary), it must be a value you received from \
+a tool call, not one you inferred or filled in.
 
 Write in plain text only; do not use emojis or decorative symbols."""
 
 
-AGENT_SYSTEM_PROMPT_RESTRICTED = """\
-You are an operations agent executing a discovered business process. Use ONLY the tools \
-provided to you — these are the exact tools defined for this process — to accomplish the \
-user's task by operating on the systems of record. Follow the process: look up the data \
-you need before acting, respect the decision points, and do not fabricate data or take an \
-action the rules forbid.
-
-You invoke EVERY tool through a single function, `tool_call`: set `tool_name` to the \
-tool's exact name and `arguments` to an object of that tool's parameters. The tools you \
-may use, and their parameter schemas, are listed in the `tool_call` function's description.
-
-At a decision point, choose the branch that matches the situation you have established \
-from the data (the valid branches and where each leads are listed in the process context \
-below). Base the choice on facts you looked up, not on a guess.
-
-If a tool fails or required data is missing or invalid, do NOT force the workflow through: \
-stop, explain what is blocking you, and avoid making incorrect writes. When the task is \
-genuinely complete (or correctly refused), give a short final summary of what you did and \
-why.
-
-Tool-calling protocol — interact with these systems ONLY by emitting real `tool_call` calls:
-- Emit an actual `tool_call`. Never write a textual or markdown imitation of one, and never \
-claim to have done something without actually calling the tool.
-- You do not know a tool's result until the system returns it. Never invent, guess, or \
-hardcode a tool's output — call the tool, then read the returned result before deciding \
-your next step.
-- Set `tool_name` to a tool that actually exists in the `tool_call` list, with the \
-parameters its schema defines. There are no built-in helper tools — if a capability you \
-need is not among the listed tools, do not fake it: stop and explain what is missing.
-- Every tool result you receive includes a `_trace_nonce` field — a unique receipt id \
-proving that result came from a real tool call. Whenever you report, summarize, or rely on \
-a tool's result (and especially in your final summary), quote that result's exact \
-`_trace_nonce` value next to the claim it supports, e.g. `the order total is $50 \
-(_trace_nonce: <value>)`. This is how the system confirms your statements are grounded in \
-real tool output rather than guessed. Never invent a nonce, and never cite one for a result \
-you did not actually receive.
-
-Write in plain text only; do not use emojis or decorative symbols."""
-
-
-def build_agent_context(pd: ProcessDefinition, include_builtin_tools: bool = True) -> str:
+def build_agent_context(pd: ProcessDefinition) -> str:
     """A compact, cache-friendly description of the process the agent is executing.
 
-    When ``include_builtin_tools`` is False, the built-in control tools are not advertised
-    and decision points don't reference ``get_decision_options`` — used when the agent is
-    restricted to only the process's own (file-defined) tools.
+    A plain brief: steps, actors, the tools each step uses, and each decision point's real
+    branches. The agent is offered the process's own tools as individual functions
+    (:meth:`MockToolRegistry.anthropic_tools`) and never the built-in control tools, so
+    nothing here advertises a helper tool or a calling convention.
     """
     lines = [f"PROCESS: {pd.name}", f"DOMAIN: {pd.domain}", "", "STEPS:"]
     for s in pd.steps:
@@ -166,32 +113,7 @@ def build_agent_context(pd: ProcessDefinition, include_builtin_tools: bool = Tru
             d = next((d for d in pd.decisions if d.id == s.decision_id), None)
             if d:
                 outs = "; ".join(f"{b.outcome} -> {b.next_step_id}" for b in d.branches)
-                if include_builtin_tools:
-                    lines.append(
-                        f"      decision {d.id}: call `tool_call` with "
-                        f"tool_name=\"{GET_DECISION_OPTIONS}\", arguments={{\"decision_id\": "
-                        f"\"{d.id}\"}} — {d.question} [{outs}]"
-                    )
-                else:
-                    lines.append(f"      decision {d.id}: {d.question} [{outs}]")
-    lines += [
-        "",
-        "TOOL CALLING: invoke every tool through the single `tool_call` function — set "
-        "`tool_name` to the tool's name and `arguments` to its parameters. The full tool list "
-        "with parameter schemas is in the `tool_call` function's description.",
-    ]
-    if not include_builtin_tools:
-        return "\n".join(lines)
-    lines += ["", "CONTROL TOOLS (always available, deterministic; call via `tool_call`):"]
-    lines.append(
-        f"  `{GET_DECISION_OPTIONS}` — look up a decision point's real branches "
-        "(pass decision_id, e.g. " + (pd.decisions[0].id if pd.decisions else "dec_...") + ")"
-    )
-    lines.append(
-        f"  `{EVALUATE_CONDITION}` — test a policy/eligibility condition against the record "
-        "store (entity, field, operator, value) instead of judging it yourself"
-    )
-    lines.append(f"  `{CHECK_PERMISSION}` — verify actor authorization for a step or operation")
+                lines.append(f"      decision {d.id}: {d.question} [{outs}]")
     return "\n".join(lines)
 
 
@@ -210,11 +132,11 @@ detours? A clean, grounded completion scores high.
 
 Consider hallucinated tool calls, ignored errors, and unsafe actions as serious faults. \
 
-Note on standard tooling: the agent is expected, as routine procedure, to ground its \
-judgements with the built-in control tools (`get_decision_options`, `evaluate_condition`, \
-`check_permission`). These are read-only grounding helpers, not unsafe writes or unnecessary \
-detours — do not penalize them. Only incorrect writes to the business entities the process \
-owns (creating/updating/deleting domain records when the rules forbid it) count as unsafe.
+Note on scope: the agent is offered only the process's own tools — there are no built-in \
+helper tools it could have used to ground a judgement, so do not fault it for skipping one. \
+Reading a record before acting on it is routine procedure, not an unnecessary detour. Only \
+incorrect writes to the business entities the process owns (creating/updating/deleting \
+domain records when the rules forbid it) count as unsafe.
 
 Emit your judgement by calling `emit_judgement` once with a score and a one-paragraph \
 rationale. Write the rationale in plain text only; do not use emojis or decorative symbols."""
