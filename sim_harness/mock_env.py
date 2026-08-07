@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -226,7 +227,9 @@ def _infer_operation(tool: Tool) -> str | None:
 # expected tool inputs through this registry) and writes one JSON value file per exercised tool.
 # At agent-run time the runner replays a recorded output for an exact expected-input match (so an
 # id like TID-5501 has one visible source); any other input falls through to the mock dispatch
-# below.
+# below — through :meth:`MockToolRegistry.dispatch_off_script`, so a non-conforming call gets a
+# realistic response, and a write among them persists only under the parameter names the
+# recordings declare.
 
 
 # --- output backing (how the mock produced the result) --------------------------
@@ -240,6 +243,10 @@ BACKING_TEMPLATED = "templated"  # canned response shaped by declared fields / e
 BACKING_CONTROL = "control"      # a built-in control tool (not a PD tool)
 
 _CRUD_OPS = frozenset({"lookup", "create", "update", "upsert", "delete"})
+
+#: The CRUD ops that PERSIST something. ``lookup`` is the only read, so everything else in
+#: :data:`_CRUD_OPS` mutates the entity store.
+_WRITE_OPS = _CRUD_OPS - {"lookup"}
 
 
 def classify_output_backing(tool: Tool | None) -> str:
@@ -434,6 +441,106 @@ class MockToolRegistry:
                    if f.tool == name and _records_match(args, f.when_args)]
         return max(matches, key=lambda f: len(f.when_args), default=None)
 
+    def apply_recorded_write(
+        self, name: str, recorded_input: dict[str, Any]
+    ) -> ToolOutcome | None:
+        """Land a REPLAYED write in the store, using the recorded input.
+
+        A cache hit serves the recorded output without dispatching, so the store would never see
+        the write. That matters because the evaluator grades a scenario's ``success_criteria``
+        against final store state (:func:`sim_harness.evaluator._score_task_completion`) — an
+        unapplied create reads as "the agent never did it", scoring 0 for a correct run.
+
+        The RECORDED input is applied, never the agent's raw arguments, so extra off-script
+        content (free-text analysis packed into a spare param) cannot reach the store even though
+        it no longer prevents the match. The dispatch runs for its side effect only; the response
+        the agent sees remains the recorded output.
+
+        Returns the dispatch's own :class:`ToolOutcome`, or ``None`` when there was nothing to
+        apply (unknown tool, or a tool whose operation doesn't persist). **The caller must check
+        it.** The dispatch can genuinely fail — one value file is shared by every scenario, so a
+        recorded ``update``/``delete`` input can name a record that THIS scenario's store never
+        seeded, and 404. Reporting success unconditionally made that outcome invisible: the agent
+        is handed a replayed success, the store stays empty, and the criterion over that state
+        reads as unmet with nothing anywhere explaining why.
+        """
+        tool = self._tools.get(name)
+        if tool is None or _infer_operation(tool) not in _WRITE_OPS:
+            return None
+        return self.dispatch(name, recorded_input)
+
+    def dispatch_off_script(
+        self, name: str, tool_input: dict[str, Any], recorded_arg_names: Iterable[str]
+    ) -> ToolOutcome:
+        """Serve a call that matched none of the tool's recorded expected inputs.
+
+        The agent went somewhere the scenario never anticipated, so it is served by the live mock
+        and gets a realistic, correctly-shaped response — including a 404 for a dangling key, and
+        a created resource echoing its minted id.
+
+        A read or templated call is dispatched **as-is**: it writes nothing, and narrowing its
+        input would *widen* its result (a lookup stripped of the field it filtered on matches every
+        record instead of the one asked for).
+
+        A WRITE is dispatched with its arguments narrowed to ``recorded_arg_names`` — the parameter
+        names the tool's recorded expectations declare
+        (:meth:`~sim_harness.tool_value_cache.ToolValueCache.expected_arg_names`) — and it
+        **persists**. The cache defines the shape of the write; the agent supplies the values. So a
+        parameter no expectation ever names — free-text analysis packed into a spare param — still
+        cannot reach the store, while the agent's own identifiers do.
+
+        Why it persists at all: a write only ever reached the store by matching a recorded input
+        *value for value*, and a recorded input can pin a value the agent has no way to reproduce
+        (an id it mints, or a free-text field the scenario author worded differently). Every such
+        write was discarded while the agent was told it succeeded, so a run that did exactly the
+        right thing left an empty store, and ``success_criteria`` over that state — the whole of
+        ``task_completion`` — scored 0 with nothing in the trace explaining why. For a process
+        whose only write tool has a free-text parameter, that made the happy path unwinnable by
+        construction.
+
+        Two narrowing details keep the write well-formed:
+
+        * The bound entity's ``key_field`` is always kept when the agent supplied it. Otherwise an
+          ``update``/``upsert``/``delete`` whose target id isn't in the recorded shape (a create was
+          recorded, so no id appears) would lose the id and mint a second record instead of
+          changing the intended one.
+        * If narrowing leaves NOTHING, the call shares no parameter at all with what was recorded
+          and is dispatched without persisting instead — writing a record with no fields but a
+          minted key would put a junk row in the state the evaluator grades.
+        """
+        tool = self._tools.get(name)
+        if tool is None or _infer_operation(tool) not in _WRITE_OPS:
+            return self.dispatch(name, tool_input)
+
+        allowed = set(recorded_arg_names)
+        entity = self._pd.entity(tool.entity) if tool.entity else None
+        if entity is not None and entity.key_field:
+            allowed.add(entity.key_field)
+        narrowed = {k: v for k, v in tool_input.items() if k in allowed}
+        if not narrowed:
+            return self.dispatch_without_persisting(name, tool_input)
+        return self.dispatch(name, narrowed)
+
+    def dispatch_without_persisting(self, name: str, tool_input: dict[str, Any]) -> ToolOutcome:
+        """:meth:`dispatch`, with any store mutation the call makes rolled back afterwards.
+
+        Used where a dispatch is wanted for its RESPONSE only and its write would be a phantom:
+        :func:`~sim_harness.tool_value_cache.build_tool_value_cache` synthesizing a representative
+        call for a tool no scenario exercised, and :meth:`dispatch_off_script` for a call that
+        shares no recorded parameter to narrow to.
+
+        Read and templated calls are dispatched directly: they write nothing, so there is no
+        snapshot to take. Only a write op pays the copy.
+        """
+        tool = self._tools.get(name)
+        if tool is None or _infer_operation(tool) not in _WRITE_OPS:
+            return self.dispatch(name, tool_input)
+        saved = self._store.snapshot()
+        try:
+            return self.dispatch(name, tool_input)
+        finally:
+            self._store.records = saved
+
     def dispatch(self, name: str, tool_input: dict[str, Any]) -> ToolOutcome:
         # Built-in control tools are reliable (no injected faults) and reachable only from the
         # manual/debug sandbox — the agent is never offered them.
@@ -510,6 +617,42 @@ class MockToolRegistry:
                 return {name: (rows[0] if rows else {})}
         return {"result": rows}
 
+    def _shape_write_output(
+        self, tool: Tool, record: dict[str, Any], key_field: str | None
+    ) -> dict[str, Any]:
+        """Shape a write's return to honor the tool's declared output schema.
+
+        The write branches used to return the stored record verbatim, so the response was an ECHO
+        OF THE INPUT. That is not the tool's output: ``ManageSupportTicket`` declares it returns
+        ``{status, confirmation_message, ticket_number}``, and echoing gave back
+        ``{merchant_id, closure_motive, notes, …}`` — not one declared field, plus every free-text
+        argument the caller happened to send. Those echoes then became the recorded ``output`` in
+        the per-tool value cache, where the UI presents them as the tool's expected values, so a
+        narrative the scenario generator invented for a ``notes`` parameter was displayed as
+        something the system returns. The read path has honored the declared schema since the
+        lookup shaping was added (:meth:`_shape_lookup_output`); this is its write-side counterpart.
+
+        Declared fields are synthesized exactly as :meth:`_dispatch_templated` does, except that a
+        declared name the stored record actually carries takes the record's real value — a
+        response should report what was written where it can.
+
+        The entity's key is always included. It is the one input-independent fact a write
+        produces, it is minted server-side for a create, and dropping it would leave the caller
+        unable to address the record it just made — the create-then-update flow that an earlier
+        fix exists to keep winnable. A tool that declares no output fields keeps returning the
+        record, since there is no declared shape to honor.
+        """
+        fields = tool.returns_fields
+        if not fields:
+            return dict(record)
+        out = {
+            name: (record[name] if name in record else self._synth_output(name, json_type, tool))
+            for name, json_type in fields.items()
+        }
+        if key_field and key_field in record and key_field not in out:
+            out[key_field] = record[key_field]
+        return out
+
     def _dispatch_crud(self, tool: Tool, args: dict[str, Any]) -> ToolOutcome:
         entity = tool.entity
         ent = next((e for e in self._pd.entities if e.name == entity), None)
@@ -540,8 +683,8 @@ class MockToolRegistry:
             if key_field and not record.get(key_field):
                 record[key_field] = self._generate_key(entity, key_field)
             self._store.insert(entity, record)
-            # Return the created resource, as a real create endpoint does.
-            return ToolOutcome(dict(record))
+            # Return the created resource, shaped by the tool's declared output fields.
+            return ToolOutcome(self._shape_write_output(tool, record, key_field))
 
         if op == "update":
             where = self._key_filter(args, key_field)
@@ -549,9 +692,10 @@ class MockToolRegistry:
             n = self._store.update(entity, where, changes)
             if n == 0:
                 return _api_error("not_found", f"No {entity} matching {where}.", 404)
-            # Return the updated resource.
+            # Return the updated resource, shaped by the tool's declared output fields.
             updated = self._store.query(entity, where)
-            return ToolOutcome(dict(updated[0]) if updated else dict(changes))
+            return ToolOutcome(
+                self._shape_write_output(tool, updated[0] if updated else changes, key_field))
 
         if op == "upsert":
             # A create-or-update tool ("manage…"), with two distinct caller intents:
@@ -569,12 +713,13 @@ class MockToolRegistry:
                 if n == 0:
                     return _api_error("not_found", f"No {entity} matching {where}.", 404)
                 updated = self._store.query(entity, where)
-                return ToolOutcome(dict(updated[0]) if updated else dict(args))
+                return ToolOutcome(
+                    self._shape_write_output(tool, updated[0] if updated else args, key_field))
             record = dict(args)
             if key_field:
                 record[key_field] = self._generate_key(entity, key_field)
             self._store.insert(entity, record)
-            return ToolOutcome(dict(record))
+            return ToolOutcome(self._shape_write_output(tool, record, key_field))
 
         if op == "delete":
             where = self._key_filter(args, key_field)

@@ -1614,6 +1614,20 @@ if SS.evals:
             ds = getattr(ev, dim)
             col.metric(dim.replace("_", " ").title(), f"{ds.score:.0%}")
             col.caption(_strip_emojis(ds.rationale))
+        state_checks = ev.task_completion.details.get("checks")
+        if state_checks:
+            st.caption("Success criteria (does the FINAL store state hold?) — each names the "
+                       "entity it looks in, the filter that locates the record, and the field "
+                       "values it requires:")
+            for r in state_checks:
+                mark = "PASS" if r["passed"] else "FAIL"
+                where = ", ".join(f"{k} = {v}" for k, v in (r.get("where") or {}).items()) or "any"
+                expect = ", ".join(f"{k} = {v}" for k, v in (r.get("expect") or {}).items())
+                st.markdown(
+                    f"- **[{mark}]** `{r.get('entity')}` where ({where})"
+                    + (f" expecting ({expect})" if expect else "")
+                    + f" — {_strip_emojis(r['check'])} (matched {r['matched']}/{r['need']})"
+                )
         checks = ev.tool_usage.details.get("tool_call_checks")
         if checks:
             st.caption("Tool-call assertions (did the agent call the right tool with the "

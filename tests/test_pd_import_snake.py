@@ -329,20 +329,25 @@ def test_upsert_tool_opens_then_updates_without_error():
     from sim_harness.mock_env import EntityStore, MockToolRegistry
 
     pd = _pd()
-    reg = MockToolRegistry(pd, EntityStore(pd))
+    store = EntityStore(pd)
+    reg = MockToolRegistry(pd, store)
 
     # First call: no SupportTicket exists yet -> upsert opens one (minting the key), no error.
-    # Create returns the created resource.
     opened = reg.dispatch("ManageSupportTicket", {"status": "open"})
     assert opened.is_error is False
     new_id = opened.content["ticket_id"]
     assert new_id  # a key was minted
-    assert opened.content["status"] == "open"
+    # The response honors the tool's DECLARED output (`ticket_id` only) rather than echoing the
+    # input back, so `status` is not in it — but the write itself landed:
+    assert opened.content == {"ticket_id": new_id}
+    assert store.query("SupportTicket", {"ticket_id": new_id})[0]["status"] == "open"
 
-    # Second call keyed to that ticket: updates it in place, returns the updated resource.
+    # Second call keyed to that ticket: updates it in place, returns the declared output.
     updated = reg.dispatch("ManageSupportTicket", {"ticket_id": new_id, "status": "resolved"})
     assert updated.is_error is False
-    assert updated.content["ticket_id"] == new_id and updated.content["status"] == "resolved"
+    assert updated.content["ticket_id"] == new_id
+    rows = store.query("SupportTicket", {"ticket_id": new_id})
+    assert len(rows) == 1 and rows[0]["status"] == "resolved"
 
 
 def test_upsert_description_heuristic_needs_contiguous_phrase():

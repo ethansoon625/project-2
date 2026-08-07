@@ -348,6 +348,13 @@ class TraceEvent(_Base):
     tool_input: dict[str, Any] | None = None
     tool_result: Any = None
     is_error: bool = False
+    #: Argument names the agent supplied that the harness has no expectation for — the agent going
+    #: off script (typically free-text prose packed into an extra param). On a cache match these are
+    #: the keys the matched expected input doesn't declare; on a miss, the keys no recorded call for
+    #: the tool uses. Recorded so the deviation stays visible in the trace even though these keys
+    #: are ignored when matching and never reach the entity store. Empty when the call conformed, or
+    #: when nothing was recorded for the tool to compare against.
+    off_script_args: list[str] = Field(default_factory=list)
     # Deprecated / inert: these held the per-tool schema-validation verdict, which was dropped
     # when the tool modules became a value cache (sim_harness.tool_value_cache). The fields are
     # retained so previously persisted traces still round-trip, but nothing populates them now.

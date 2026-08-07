@@ -6,6 +6,7 @@ tab has been closed for the grace period, and does NOT happen on a refresh, befo
 been confirmed live, or when the runtime can't honestly answer whether a session is active.
 """
 
+import logging
 import threading
 
 from session_cleanup import (
@@ -37,6 +38,41 @@ def test_clear_removes_the_value_folder_and_nothing_beside_it(tmp_path):
 def test_clear_is_a_noop_when_there_is_nothing_to_remove(tmp_path):
     """Wiping twice (or before any build) is harmless — the watcher may fire on an empty dir."""
     assert clear_tool_value_cache(tmp_path / "never_built") is False
+
+
+# The wipe is BOUNDED: flat `*.json` only, never recursive. `build_tool_value_cache` forwards
+# whatever `cache_dir` it was handed straight into this function, so when it was a `shutil.rmtree`
+# a stray `cache_dir="."` would have deleted the working tree. These pin the bound.
+
+def test_clear_never_recurses_into_subdirectories(tmp_path, caplog):
+    """A nested tree inside the target survives untouched, including nested `.json`."""
+    target = tmp_path / "tool_values"
+    (target / "src").mkdir(parents=True)
+    (target / "lookup-order.json").write_text("{}", encoding="utf-8")
+    (target / "src" / "main.py").write_text("print('precious')", encoding="utf-8")
+    (target / "src" / "nested.json").write_text('{"keep": true}', encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="sim_harness.tool_value_cache"):
+        assert clear_tool_value_cache(target) is True
+
+    assert not (target / "lookup-order.json").exists()          # the value file went
+    assert (target / "src" / "main.py").read_text() == "print('precious')"
+    assert (target / "src" / "nested.json").read_text() == '{"keep": true}'
+    # The folder itself is kept, because emptying it of value files did not empty it.
+    assert target.exists()
+    assert "still holds non-value entries" in caplog.text
+
+
+def test_clear_keeps_a_non_value_file_sitting_in_the_folder(tmp_path):
+    """Only `*.json` is removed; anything else in the folder stays (and keeps the folder)."""
+    target = tmp_path / "tool_values"
+    target.mkdir()
+    (target / "lookup-order.json").write_text("{}", encoding="utf-8")
+    (target / "notes.txt").write_text("hand-written", encoding="utf-8")
+
+    assert clear_tool_value_cache(target) is True
+    assert not (target / "lookup-order.json").exists()
+    assert (target / "notes.txt").read_text() == "hand-written"
 
 
 # --- when to wipe ----------------------------------------------------------------
