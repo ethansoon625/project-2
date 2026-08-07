@@ -1,16 +1,22 @@
 """Headless end-to-end run of the harness against the live Claude API.
 
 Runs the full pipeline without Streamlit and prints a readable summary:
-  generate_pd -> build_scenarios -> run_scenario (per scenario) -> evaluate -> readiness
+  import_pd_files -> build_scenarios -> build_tool_value_cache -> run_scenario (per scenario)
+  -> evaluate -> readiness
+
+A workflow is supplied ONLY as JSON files — a process_definition.json plus a global_catalog.json
+that defines its tools/entities (required, not bundled), optionally with an all_map.json.
 
 Usage:
-  python scripts/e2e_run.py ["workflow description"]
+  python scripts/e2e_run.py <process_definition.json> <global_catalog.json> [all_map.json ...]
 
-Reads ANTHROPIC_API_KEY from the environment or a local .env file.
+At least one JSON file is required (the tool set must be provided). Reads ANTHROPIC_API_KEY
+from the environment or a local .env file.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 
 from dotenv import load_dotenv
@@ -19,15 +25,11 @@ from sim_harness import llm
 from sim_harness.agent_runner import run_scenario
 from sim_harness.config import get_settings
 from sim_harness.evaluator import evaluate
-from sim_harness.pd_generator import generate_pd
+from sim_harness.pd_map_import import import_pd_files
 from sim_harness.readiness import DIMENSION_WEIGHTS, build_readiness
 from sim_harness.scenario_builder import build_scenarios
 from sim_harness.schema import EvalResult
-
-DEFAULT_WORKFLOW = (
-    "Process a customer refund request: verify the order exists and is eligible, "
-    "check the refund policy window, then issue the refund and notify the customer."
-)
+from sim_harness.tool_value_cache import build_tool_value_cache
 
 
 def main() -> int:
@@ -37,11 +39,16 @@ def main() -> int:
         print("ERROR: ANTHROPIC_API_KEY is not set (env or .env). Aborting.")
         return 1
 
-    workflow = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_WORKFLOW
-    print(f"\n=== WORKFLOW ===\n{workflow}\n")
-
-    print("=== 1. Generating normalized PD output ===")
-    pd = generate_pd(workflow)
+    paths = sys.argv[1:]
+    if not paths:
+        print("ERROR: supply at least a global_catalog.json (and usually a process_definition.json).")
+        print("Usage: python scripts/e2e_run.py <process_definition.json> <global_catalog.json> "
+              "[all_map.json ...]")
+        return 1
+    print("\n=== 1. Loading normalized PD output from JSON ===")
+    print(f"Files: {', '.join(paths)}")
+    datas = [json.loads(open(p, encoding="utf-8").read()) for p in paths]
+    pd = import_pd_files(datas)
     print(f"Process: {pd.name}  (domain: {pd.domain})")
     print(f"  steps={len(pd.steps)} decisions={len(pd.decisions)} tools={len(pd.tools)} "
           f"entities={len(pd.entities)} skills={len(pd.skills)}")
@@ -57,6 +64,11 @@ def main() -> int:
         print(f"       goal: {sc.goal_prompt}")
         if sc.injected_failures:
             print(f"       injected: {[f.tool + ':' + f.mode for f in sc.injected_failures]}")
+
+    print("\n=== 2b. Mocking scenarios into the per-tool value cache ===")
+    cache_dir = build_tool_value_cache(pd, scenarios)
+    n_files = len(list(cache_dir.glob("*.json")))
+    print(f"   wrote {n_files} tool value file(s) to {cache_dir}")
 
     print("\n=== 3. Running agent + 4. Evaluating (with LLM judge) ===")
     judge_client = llm.get_client()

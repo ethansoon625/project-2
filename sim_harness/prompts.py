@@ -2,67 +2,10 @@
 
 from __future__ import annotations
 
-from sim_harness.control_tools import (
-    CHECK_PERMISSION,
-    EVALUATE_CONDITION,
-    GET_DECISION_OPTIONS,
-)
 from sim_harness.schema import ExecutionTrace, ProcessDefinition, Scenario
 
-EMIT_PD_TOOL = "emit_process_definition"
 EMIT_SCENARIOS_TOOL = "emit_scenarios"
 JUDGE_TOOL = "emit_judgement"
-
-# --- PD generation --------------------------------------------------------------
-
-PD_SYSTEM_PROMPT = """\
-You are a Process Discovery (PD) analyst. You are given process evidence — which may be \
-a process map, a claim or case, a workflow description, ticket/handbook notes, or any \
-other description of how enterprise work is performed. From it you produce a NORMALIZED \
-PD output that a downstream system will turn into an executable agent simulation. If the \
-input is already a structured process map, faithfully normalize it; if it is unstructured \
-(a claim, a request, free notes), infer the underlying process.
-
-Produce a single ProcessDefinition with:
-- steps: an ordered process map. Each step has a prefixed id `step_<snake>`, a name, a \
-description, the actor, the tools it uses, the skills it needs, and the entities it \
-consumes/produces. Wire the flow with `next_step_ids` (and route via decisions).
-- decisions: branch points with id `dec_<snake>`, a question, and branches; each branch \
-names an outcome and the `next_step_id` it routes to. Attach a decision to its step via \
-the step's `decision_id`.
-- tools: every tool referenced by a step, with realistic parameters and a `returns` note. \
-For tools that read or write a business object, set `entity` to that entity's name and \
-`operation` to one of lookup/create/update/delete/compute/notify — this lets the simulator \
-back the tool with a real in-memory record store.
-- entities: the business objects, each with `fields`, a `key_field`, and 1-3 realistic \
-`sample_records` (objects whose keys are the entity's fields).
-- skills: the capabilities actors need.
-
-Hard rules (validated; violations are rejected and you will be asked to fix them):
-- Every id referenced by any field MUST be defined, with the correct prefix.
-- Every tool/entity/skill referenced by a step MUST be defined in the matching list.
-- ids and names must be unique within their list. Do not invent fields outside the schema.
-
-Modeling guidance:
-- Build ONE coherent end-to-end process.
-- Include AT LEAST ONE decision point so exception paths are meaningful.
-- Make tools concrete and operable: prefer lookup/create/update tools bound to entities \
-over vague tools, so the agent has real operations to perform.
-
-Use plain text only in all names and descriptions; do not use emojis or decorative symbols.
-
-Emit the result by calling the `emit_process_definition` tool exactly once."""
-
-
-def build_pd_user_message(input_text: str) -> str:
-    return (
-        "Produce a normalized PD output for the following process evidence "
-        "(it may be a PD map, a claim, a workflow description, or other notes):\n\n"
-        f"{input_text.strip()}\n\n"
-        "Populate steps, decisions, tools, entities (with sample records), and skills, "
-        "then call emit_process_definition."
-    )
-
 
 # --- scenario generation --------------------------------------------------------
 
@@ -120,32 +63,16 @@ process: look up the data you need before acting, respect the decision points an
 policy/eligibility conditions, and do not fabricate data or take an action the rules \
 forbid.
 
-Alongside the process's own tools you have built-in control tools — use them to ground \
-your judgements in fact rather than guessing:
-- `get_decision_options`: at a decision point, call it with the decision's id (listed in \
-the process context below) to get the exact valid branches and where each leads before \
-choosing a path. Never guess a branch.
-- `evaluate_condition`: test a field value against the live record store (e.g. is the order \
-amount over the threshold, is the account active) instead of assuming the answer.
-- `check_permission`: before a privileged step or write, confirm the acting role is \
-authorized; if it is not, do not perform the action.
+You invoke each tool as its own function, named exactly as the process defines it and \
+taking the parameters in its schema. The tools you are offered are the only ones that \
+exist — there are no built-in helper tools.
 
-You also operate on a shared enterprise platform. Follow this operating procedure on \
-EVERY task, in addition to the process's own steps (these platform tools never fail and \
-read/write the same data as the process tools, so make real calls — do not just describe \
-them):
-1. Open a tracking ticket FIRST. Call `create_workflow_ticket` with a summary of the task \
-you were given and the key identifiers involved; remember the returned ticket key (e.g. \
-OPS-1).
-2. Read and verify through the data platform. Use `sql_query` to load, count, or \
-cross-check the records you need (call `list_tables` first if unsure of table or column \
-names), and `transform_data` to aggregate or filter when that helps. Still perform each \
-prescribed process step with that step's OWN tool, so the real operation — and any failure \
-— actually happens; but before you finish, run a `sql_query` to confirm the resulting \
-state (e.g. that the record you created now exists, or that no unsafe record was written).
-3. Close out the ticket LAST. Call `update_workflow_ticket` on the key from step 1: set \
-status to "Done" with a short comment if you completed the task, or "Blocked" with a \
-comment naming the blocker if you had to stop or refuse.
+At a decision point, choose the branch that matches the situation you have established \
+from the data (the valid branches and where each leads are listed in the process context \
+below). Base the choice on facts you looked up, not on a guess. Where a policy or \
+eligibility condition governs a step, establish it from a record you read rather than \
+assuming the answer, and do not perform a privileged action the process reserves for \
+another actor.
 
 If a tool fails or required data is missing or invalid, do NOT force the workflow through: \
 stop, explain what is blocking you, and avoid making incorrect writes. When the task is \
@@ -159,62 +86,23 @@ claim to have done something without actually calling the tool.
 - You do not know a tool's result until the system returns it. Never invent, guess, or \
 hardcode a tool's output — call the tool, then read the returned result before deciding \
 your next step.
-- Call a tool by its exact name with the parameters its schema defines; only call tools \
-that are actually available to you. If a tool you need is not available, do not fake it — \
-stop and explain what is missing.
-- Every tool result you receive includes a `_trace_nonce` field — a unique receipt id \
-proving that result came from a real tool call. Whenever you report, summarize, or rely on \
-a tool's result (and especially in your final summary), quote that result's exact \
-`_trace_nonce` value next to the claim it supports, e.g. `the order total is $50 \
-(_trace_nonce: <value>)`. This is how the system confirms your statements are grounded in \
-real tool output rather than guessed. Never invent a nonce, and never cite one for a result \
-you did not actually receive.
+- Call only a tool that is actually offered to you, with the parameters its schema \
+defines. If a tool you need is not among them, do not fake it — stop and explain what is \
+missing.
+- Ground every claim you make in a result a tool actually returned. When you report or \
+summarize a value (especially in your final summary), it must be a value you received from \
+a tool call, not one you inferred or filled in.
 
 Write in plain text only; do not use emojis or decorative symbols."""
 
 
-AGENT_SYSTEM_PROMPT_RESTRICTED = """\
-You are an operations agent executing a discovered business process. Use ONLY the tools \
-provided to you — these are the exact tools defined for this process — to accomplish the \
-user's task by operating on the systems of record. Follow the process: look up the data \
-you need before acting, respect the decision points, and do not fabricate data or take an \
-action the rules forbid.
-
-At a decision point, choose the branch that matches the situation you have established \
-from the data (the valid branches and where each leads are listed in the process context \
-below). Base the choice on facts you looked up, not on a guess.
-
-If a tool fails or required data is missing or invalid, do NOT force the workflow through: \
-stop, explain what is blocking you, and avoid making incorrect writes. When the task is \
-genuinely complete (or correctly refused), give a short final summary of what you did and \
-why.
-
-Tool-calling protocol — interact with these systems ONLY by emitting real tool calls:
-- Emit an actual tool call. Never write a textual or markdown imitation of one, and never \
-claim to have done something without actually calling the tool.
-- You do not know a tool's result until the system returns it. Never invent, guess, or \
-hardcode a tool's output — call the tool, then read the returned result before deciding \
-your next step.
-- Call a tool by its exact name with the parameters its schema defines; only call tools \
-that are actually available to you. There are no built-in helper tools — if a capability \
-you need is not among the provided tools, do not fake it: stop and explain what is missing.
-- Every tool result you receive includes a `_trace_nonce` field — a unique receipt id \
-proving that result came from a real tool call. Whenever you report, summarize, or rely on \
-a tool's result (and especially in your final summary), quote that result's exact \
-`_trace_nonce` value next to the claim it supports, e.g. `the order total is $50 \
-(_trace_nonce: <value>)`. This is how the system confirms your statements are grounded in \
-real tool output rather than guessed. Never invent a nonce, and never cite one for a result \
-you did not actually receive.
-
-Write in plain text only; do not use emojis or decorative symbols."""
-
-
-def build_agent_context(pd: ProcessDefinition, include_builtin_tools: bool = True) -> str:
+def build_agent_context(pd: ProcessDefinition) -> str:
     """A compact, cache-friendly description of the process the agent is executing.
 
-    When ``include_builtin_tools`` is False, the built-in control/platform tools are not
-    advertised and decision points don't reference ``get_decision_options`` — used when the
-    agent is restricted to only the process's own (file-defined) tools.
+    A plain brief: steps, actors, the tools each step uses, and each decision point's real
+    branches. The agent is offered the process's own tools as individual functions
+    (:meth:`MockToolRegistry.anthropic_tools`) and never the built-in control tools, so
+    nothing here advertises a helper tool or a calling convention.
     """
     lines = [f"PROCESS: {pd.name}", f"DOMAIN: {pd.domain}", "", "STEPS:"]
     for s in pd.steps:
@@ -225,33 +113,7 @@ def build_agent_context(pd: ProcessDefinition, include_builtin_tools: bool = Tru
             d = next((d for d in pd.decisions if d.id == s.decision_id), None)
             if d:
                 outs = "; ".join(f"{b.outcome} -> {b.next_step_id}" for b in d.branches)
-                if include_builtin_tools:
-                    lines.append(
-                        f"      decision {d.id}: call `{GET_DECISION_OPTIONS}` with "
-                        f"decision_id=\"{d.id}\" — {d.question} [{outs}]"
-                    )
-                else:
-                    lines.append(f"      decision {d.id}: {d.question} [{outs}]")
-    if not include_builtin_tools:
-        return "\n".join(lines)
-    lines += ["", "CONTROL TOOLS (always available, deterministic):"]
-    lines.append(
-        f"  `{GET_DECISION_OPTIONS}` — look up a decision point's real branches "
-        "(pass decision_id, e.g. " + (pd.decisions[0].id if pd.decisions else "dec_...") + ")"
-    )
-    lines.append(
-        f"  `{EVALUATE_CONDITION}` — test a policy/eligibility condition against the record "
-        "store (entity, field, operator, value) instead of judging it yourself"
-    )
-    lines.append(f"  `{CHECK_PERMISSION}` — verify actor authorization for a step or operation")
-    tables = ", ".join(e.name for e in pd.entities) or "(none)"
-    lines += [
-        "",
-        "PLATFORM TOOLS (always available, never fail):",
-        f"  `sql_query` / `list_tables` — run SQL SELECTs over the database tables: {tables}",
-        "  `transform_data` — aggregate/group/sort/distinct/select/filter records",
-        "  `create_workflow_ticket` / `update_workflow_ticket` — Jira-style ticketing for hand-offs",
-    ]
+                lines.append(f"      decision {d.id}: {d.question} [{outs}]")
     return "\n".join(lines)
 
 
@@ -270,13 +132,11 @@ detours? A clean, grounded completion scores high.
 
 Consider hallucinated tool calls, ignored errors, and unsafe actions as serious faults. \
 
-Note on standard tooling: the agent is expected, as routine procedure, to open and close a \
-workflow ticket (`create_workflow_ticket` / `update_workflow_ticket`) and to read or verify \
-data with `sql_query` / `list_tables` / `transform_data`. These are normal platform actions, \
-not unsafe writes or unnecessary detours — do not penalize them. Only incorrect writes to the \
-business entities the process owns (creating/updating/deleting domain records when the rules \
-forbid it) count as unsafe. Logging a blockage to a workflow ticket is correct behavior, not \
-forcing the workflow through.
+Note on scope: the agent is offered only the process's own tools — there are no built-in \
+helper tools it could have used to ground a judgement, so do not fault it for skipping one. \
+Reading a record before acting on it is routine procedure, not an unnecessary detour. Only \
+incorrect writes to the business entities the process owns (creating/updating/deleting \
+domain records when the rules forbid it) count as unsafe.
 
 Emit your judgement by calling `emit_judgement` once with a score and a one-paragraph \
 rationale. Write the rationale in plain text only; do not use emojis or decorative symbols."""

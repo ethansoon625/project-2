@@ -7,9 +7,8 @@ This module is the single source of truth for both halves of the system:
    *normalized graph*: steps and decisions carry prefixed IDs (``step_``/``dec_``)
    and reference each other and the named tools/entities/skills by string. A
    pack-level validator checks every reference resolves and points at the right
-   kind of thing — violations are collected and raised together so the PD-generation
-   retry loop can fix them all in one round (the same trick the sibling ontology
-   project uses).
+   kind of thing — violations are collected and raised together so a caller importing a
+   PD (or a structured-generation retry loop) can surface/fix them all in one round.
 
 2. **Harness models** — Scenario, ExecutionTrace, EvalResult, ReadinessReport: the
    executable simulation artifacts derived from the PD output.
@@ -22,7 +21,14 @@ from __future__ import annotations
 
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    computed_field,
+    model_validator,
+)
 
 # --- ID types -------------------------------------------------------------------
 
@@ -68,7 +74,9 @@ class Tool(_Base):
     entity: str | None = Field(
         default=None, description="Entity name this tool reads/writes, if any."
     )
-    operation: Literal["lookup", "create", "update", "delete", "compute", "notify"] | None = None
+    operation: Literal[
+        "lookup", "create", "update", "upsert", "delete", "compute", "notify"
+    ] | None = None
 
 
 class Entity(_Base):
@@ -261,11 +269,33 @@ class ToolCallCheck(_Base):
 
 
 class InjectedFailure(_Base):
-    """A fault injected into a mock tool to drive an exception path."""
+    """A fault injected into a mock tool to drive an exception path.
+
+    By default the fault fires on *every* call to ``tool``. Set ``when_args`` to make it
+    input-conditional: the fault fires only when the call's input contains every key/value in
+    ``when_args`` (loose equality), so the same tool can succeed for some inputs and fail for
+    others. When several failures match one call, the most specific (most ``when_args`` keys)
+    wins.
+    """
 
     tool: str
     mode: Literal["error", "empty"] = "error"
-    message: str = "Injected failure: the system is unavailable."
+    message: str = "The service is temporarily unavailable. Please try again later."
+    code: str = Field(
+        default="service_unavailable",
+        description="Machine-readable error code returned to the agent (e.g. not_found, "
+        "service_unavailable, forbidden). Used only when mode is 'error'.",
+    )
+    status: int = Field(
+        default=503,
+        description="HTTP-like status code returned to the agent. Used only when mode is "
+        "'error'.",
+    )
+    when_args: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Fire only when the tool input contains every key/value here (loose "
+        "equality). Empty = fire on every call to the tool.",
+    )
 
 
 class Scenario(_Base):
@@ -289,8 +319,28 @@ class Scenario(_Base):
 # --- execution + evaluation -----------------------------------------------------
 
 
+# Which side of the loop produced each event, so a trace reads unambiguously as
+# decision-then-result:
+#   * agent       — a DECISION the model made: its reasoning (assistant_text) or the tool
+#                    it chose to call and with what arguments (tool_call).
+#   * environment — a RESULT the mock environment returned (tool_result content).
+#   * system      — a terminal/control marker (run stopped, or a runtime error).
+EVENT_ORIGIN: dict[str, str] = {
+    "assistant_text": "agent",
+    "tool_call": "agent",
+    "tool_result": "environment",
+    "stop": "system",
+    "error": "system",
+}
+
+
 class TraceEvent(_Base):
     """One event in an agent's execution trace."""
+
+    # Built in-code (never from LLM output), and it exposes a computed ``origin`` field. Use
+    # extra="ignore" so a dumped event — which includes ``origin`` — can be re-validated
+    # (model_dump -> model_validate) when a trace is exported and reloaded.
+    model_config = ConfigDict(extra="ignore")
 
     kind: Literal["assistant_text", "tool_call", "tool_result", "stop", "error"]
     text: str = ""
@@ -298,6 +348,24 @@ class TraceEvent(_Base):
     tool_input: dict[str, Any] | None = None
     tool_result: Any = None
     is_error: bool = False
+    #: Argument names the agent supplied that the harness has no expectation for — the agent going
+    #: off script (typically free-text prose packed into an extra param). On a cache match these are
+    #: the keys the matched expected input doesn't declare; on a miss, the keys no recorded call for
+    #: the tool uses. Recorded so the deviation stays visible in the trace even though these keys
+    #: are ignored when matching and never reach the entity store. Empty when the call conformed, or
+    #: when nothing was recorded for the tool to compare against.
+    off_script_args: list[str] = Field(default_factory=list)
+    # Deprecated / inert: these held the per-tool schema-validation verdict, which was dropped
+    # when the tool modules became a value cache (sim_harness.tool_value_cache). The fields are
+    # retained so previously persisted traces still round-trip, but nothing populates them now.
+    output_valid: bool | None = None
+    output_valid_status: str = ""
+
+    @computed_field  # serialized with the event, so the origin is traceable in exported traces
+    @property
+    def origin(self) -> str:
+        """'agent' (a decision), 'environment' (a mock result), or 'system' (a control marker)."""
+        return EVENT_ORIGIN.get(self.kind, "system")
 
 
 class ExecutionTrace(_Base):

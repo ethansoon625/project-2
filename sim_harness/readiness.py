@@ -120,15 +120,15 @@ def _missing_signals(results: list[tuple[Scenario, EvalResult]]) -> list[str]:
 def _writable_fields(pd: ProcessDefinition, entity: str | None) -> set[str]:
     """Field names any create/update tool bound to ``entity`` can actually write.
 
-    A tool writes a field only if it's a create/update on that entity and the field is one
-    of the tool's parameters — so an ``expect`` on a field outside this set is a state no
+    A tool writes a field only if it's a create/update/upsert on that entity and the field is
+    one of the tool's parameters — so an ``expect`` on a field outside this set is a state no
     run can ever reach, regardless of agent behavior.
     """
     fields: set[str] = set()
     if not entity:
         return fields
     for t in pd.tools:
-        if t.entity == entity and t.operation in ("create", "update"):
+        if t.entity == entity and t.operation in ("create", "update", "upsert"):
             fields.update(p.name for p in t.parameters)
     return fields
 
@@ -195,10 +195,14 @@ def _llm_narrative(pd, overall, scenario_reports, strengths, gaps, missing, unme
     if missing:
         lines.append("Missing tool calls / data:\n" + "\n".join(f"  - {m}" for m in missing))
 
-    response = client.messages.create(
+    create_kwargs = dict(
         model=model or get_settings().judge_model,
         max_tokens=600,
         system=llm.cached_system(NARRATIVE_SYSTEM_PROMPT),
         messages=[{"role": "user", "content": "Simulation results:\n\n" + "\n".join(lines)}],
     )
+    # Omit temperature unless configured — current models reject the deprecated param.
+    if get_settings().temperature is not None:
+        create_kwargs["temperature"] = get_settings().temperature
+    response = client.messages.create(**create_kwargs)
     return llm.text_of(response) or _deterministic_summary(pd, overall, scenario_reports, strengths, gaps)

@@ -14,13 +14,22 @@ import pytest
 
 from sim_harness.agent_runner import run_scenario
 from sim_harness.evaluator import evaluate
-from sim_harness.mock_env import EntityStore, MockToolRegistry
+from sim_harness.mock_env import (
+    BACKING_CONTROL,
+    BACKING_CRUD,
+    BACKING_TEMPLATED,
+    EntityStore,
+    MockToolRegistry,
+    classify_output_backing,
+    correct_credentials,
+    merge_initial_states,
+)
 from sim_harness.readiness import build_readiness
 from sim_harness.scenario_builder import build_scenarios
 from pydantic import ValidationError
 
 from sim_harness.schema import (
-    ExecutionTrace, ProcessDefinition, Scenario, TraceEvent,
+    Entity, ExecutionTrace, ProcessDefinition, ProcessStep, Scenario, Tool, ToolParam, TraceEvent,
 )
 from sim_harness.llm import _format_errors
 from tests.fakes import FakeClient, tool_response, text_response
@@ -77,7 +86,7 @@ def test_registry_crud_and_injected_failure(pd: ProcessDefinition):
                    injected_failures=[{"tool": "lookup_order", "mode": "error", "message": "down"}])
     reg2 = MockToolRegistry(pd, EntityStore(pd, scn), scn)
     out2 = reg2.dispatch("lookup_order", {"order_id": "ORD-1"})
-    assert out2.is_error and out2.content["error"] == "down"
+    assert out2.is_error and out2.content["error"]["message"] == "down"
 
 
 def test_create_mints_missing_key_so_update_by_key_succeeds(pd: ProcessDefinition):
@@ -89,7 +98,7 @@ def test_create_mints_missing_key_so_update_by_key_succeeds(pd: ProcessDefinitio
     # create WITHOUT supplying the key (refund_id) — as an agent would for a server-assigned id
     created = reg.dispatch("issue_refund", {"order_id": "ORD-1", "amount": 50})
     assert not created.is_error
-    key = created.content["record"]["refund_id"]
+    key = created.content["refund_id"]  # create returns the created resource
     assert key, "a key was minted and returned to the agent"
 
     # the minted key actually locates the record for a follow-up update-by-key
@@ -100,16 +109,18 @@ def test_create_mints_missing_key_so_update_by_key_succeeds(pd: ProcessDefinitio
 
 def test_anthropic_tool_schemas(pd: ProcessDefinition):
     reg = MockToolRegistry(pd, EntityStore(pd))
-    schemas = {t["name"]: t for t in reg.anthropic_tools()}
-    # PD tools + the three generic control tools (decision routing / condition / permission)
-    # + the always-available platform tools (SQL / transform / workflow).
+    # The manual/debug sandbox table: PD tools + the three control tools.
+    schemas = {t["name"]: t for t in reg.tool_schemas()}
     assert set(schemas) == {
         "lookup_order", "check_refund_policy", "issue_refund", "notify_customer",
         "get_decision_options", "evaluate_condition", "check_permission",
-        "sql_query", "list_tables", "transform_data",
-        "create_workflow_ticket", "update_workflow_ticket",
     }
     assert schemas["issue_refund"]["input_schema"]["required"] == ["refund_id", "order_id", "amount"]
+
+    # The agent is offered each business tool as its own function — no wrapper, no control tools.
+    offered = {t["name"] for t in reg.anthropic_tools()}
+    assert offered == {"lookup_order", "check_refund_policy", "issue_refund", "notify_customer"}
+    assert reg.anthropic_tools()[0]["input_schema"]["type"] == "object"
 
 
 # --- control tools (deterministic, no LLM) --------------------------------------
@@ -180,95 +191,13 @@ def test_check_permission_denies_restricted_actor():
     assert allowed.content["allowed"] is True
 
 
-# --- platform tools (deterministic SQL / transform / workflow, no LLM) ----------
-
-def test_sql_query_select_where_and_aggregate(pd: ProcessDefinition):
-    store = EntityStore(pd)
-    store.insert("Order", {"order_id": "ORD-2", "status": "cancelled", "amount": 200, "days_since_purchase": 3})
-    reg = MockToolRegistry(pd, store)
-
-    # filtered SELECT against the live store
-    out = reg.dispatch("sql_query", {"query": "SELECT order_id, amount FROM Order WHERE status = 'fulfilled'"})
-    assert not out.is_error
-    assert out.content["result"] == [{"order_id": "ORD-1", "amount": 50}]
-
-    # numeric WHERE + aggregate
-    out = reg.dispatch("sql_query", {"query": "SELECT COUNT(*) FROM Order WHERE amount > 100"})
-    assert not out.is_error and out.content["result"] == [{"count(*)": 1}]
-    out = reg.dispatch("sql_query", {"query": "SELECT SUM(amount) FROM Order"})
-    assert out.content["result"] == [{"sum(amount)": 250}]
-
-    # unknown table is a helpful error, not a crash
-    bad = reg.dispatch("sql_query", {"query": "SELECT * FROM Ghost"})
-    assert bad.is_error and "Order" in bad.content["available_tables"]
-
-
-def test_list_tables(pd: ProcessDefinition):
-    reg = MockToolRegistry(pd, EntityStore(pd))
-    out = reg.dispatch("list_tables", {})
-    names = {t["table"] for t in out.content["tables"]}
-    assert {"Order", "Refund"} <= names
-    order = next(t for t in out.content["tables"] if t["table"] == "Order")
-    assert order["row_count"] == 1 and "amount" in order["columns"]
-
-
-def test_transform_data_aggregate_group_and_sort(pd: ProcessDefinition):
-    store = EntityStore(pd)
-    store.insert("Order", {"order_id": "ORD-2", "status": "fulfilled", "amount": 150, "days_since_purchase": 1})
-    store.insert("Order", {"order_id": "ORD-3", "status": "cancelled", "amount": 75, "days_since_purchase": 2})
-    reg = MockToolRegistry(pd, store)
-
-    avg = reg.dispatch("transform_data", {"operation": "aggregate", "aggregate": "avg",
-                                          "field": "amount", "source_table": "Order"})
-    assert not avg.is_error and avg.content["result"] == pytest.approx(91.6667, abs=1e-3)
-
-    grouped = reg.dispatch("transform_data", {"operation": "group_count", "group_by": "status",
-                                              "source_table": "Order"})
-    counts = {g["status"]: g["count"] for g in grouped.content["result"]}
-    assert counts == {"fulfilled": 2, "cancelled": 1}
-
-    # sort works on inline records too
-    out = reg.dispatch("transform_data", {"operation": "sort", "field": "amount", "descending": True,
-                                          "records": [{"amount": 5}, {"amount": 9}, {"amount": 1}]})
-    assert [r["amount"] for r in out.content["result"]] == [9, 5, 1]
-
-
-def test_workflow_ticket_lifecycle(pd: ProcessDefinition):
-    reg = MockToolRegistry(pd, EntityStore(pd))
-    created = reg.dispatch("create_workflow_ticket", {"summary": "Escalate refund", "priority": "High"})
-    assert created.content["status"] == "created"
-    key = created.content["ticket_key"]
-    assert key == "OPS-1" and created.content["record"]["status"] == "To Do"
-
-    moved = reg.dispatch("update_workflow_ticket", {"ticket_key": key, "status": "In Progress",
-                                                    "comment": "picked up"})
-    assert moved.content["status"] == "updated" and moved.content["record"]["status"] == "In Progress"
-    assert moved.content["record"]["comments"] == ["picked up"]
-
-    # unknown ticket / bad status are surfaced as errors
-    assert reg.dispatch("update_workflow_ticket", {"ticket_key": "OPS-99"}).is_error
-    assert reg.dispatch("update_workflow_ticket", {"ticket_key": key, "status": "Nope"}).is_error
-
-
-def test_platform_tools_ignore_injected_failures(pd: ProcessDefinition):
-    """Faults injected on a PD tool must not disable the always-on platform tools."""
-    scn = Scenario(id="scn_x", name="x", type="exception_path", goal_prompt="g",
-                   injected_failures=[{"tool": "sql_query", "mode": "error", "message": "down"}])
-    reg = MockToolRegistry(pd, EntityStore(pd, scn), scn)
-    out = reg.dispatch("sql_query", {"query": "SELECT * FROM Order"})
-    assert not out.is_error  # platform tools take precedence and stay reliable
-
-
 def test_registry_catalog_groups_every_tool(pd: ProcessDefinition):
     scn = Scenario(id="scn_x", name="x", type="exception_path", goal_prompt="g",
                    injected_failures=[{"tool": "lookup_order", "mode": "error", "message": "Order svc down"}])
     reg = MockToolRegistry(pd, EntityStore(pd, scn), scn)
     cat = {d.name: d for d in reg.catalog()}
-    # one entry per visible tool, grouped by category
-    assert cat["get_decision_options"].category == "Process control"
-    assert cat["sql_query"].category == "Database (SQL)"
-    assert cat["transform_data"].category == "Data transformation"
-    assert cat["create_workflow_ticket"].category == "Workflow automation"
+    # one entry per business tool — control tools are not offered to the agent
+    assert "get_decision_options" not in cat
     assert cat["lookup_order"].category == "Process tool" and cat["lookup_order"].entity == "Order"
     # the scenario's injected fault is surfaced on the affected PD tool
     assert cat["lookup_order"].failure and "Order svc down" in cat["lookup_order"].failure
@@ -284,11 +213,12 @@ def test_injected_failure_short_circuits_dispatch(pd: ProcessDefinition):
                                        "message": "policy svc down"}])
     reg = MockToolRegistry(pd, EntityStore(pd, scn), scn)
     out = reg.dispatch("check_refund_policy", {"days_since_purchase": 10})
-    assert out.is_error and out.content["error"] == "policy svc down"
+    assert out.is_error and out.content["error"]["message"] == "policy svc down"
 
 
-def test_non_crud_tool_falls_back_to_echo():
-    """A non-CRUD tool with no declared output fields gets the templated echo."""
+def test_non_crud_tool_returns_neutral_success():
+    """A non-CRUD tool with no declared output returns a minimal, neutral success body —
+    no echo of inputs, tool name, or harness notes."""
     pd = ProcessDefinition(
         name="Misc",
         tools=[{"name": "do_something_obscure", "description": "no clear category",
@@ -298,33 +228,35 @@ def test_non_crud_tool_falls_back_to_echo():
     )
     reg = MockToolRegistry(pd, EntityStore(pd))
     out = reg.dispatch("do_something_obscure", {"x": "y"})
-    assert out.content["echo"] == {"x": "y"} and out.content["status"] == "ok"
+    assert out.content == {"success": True}
 
 
 # --- PD export import (process_definition.json / process_map.json) --------------
 
-def test_import_process_map_fallback_without_tools():
-    """A mined process_map.json export -> structural steps/edges, no tools."""
-    data = {
-        "mapId": "m1", "processId": "p1",
-        "workflowNodes": [
-            {"stepId": "wf_a", "nodeType": "NODE_START", "avgDurationMs": 1000.0},
-            {"stepId": "wf_b", "nodeType": "NODE_END", "avgDurationMs": 2000.0},
+def test_import_global_catalog_rejects_non_catalog_json():
+    """import_global_catalog generates a process only from a global_catalog; other exports
+    are rejected rather than silently producing an empty PD."""
+    from sim_harness.pd_map_import import import_global_catalog
+    process_map = {"mapId": "m1", "workflowNodes": [{"stepId": "wf_a", "nodeType": "NODE_START"}]}
+    with pytest.raises(ValueError):
+        import_global_catalog(process_map)                     # mined process_map -> rejected
+    with pytest.raises(ValueError):
+        import_global_catalog(json.loads(FIXTURE.read_text())) # native PD output -> rejected
+
+
+def test_import_global_catalog_accepts_only_global_catalog():
+    """A global_catalog.json generates a tools+entities process (no workflow graph)."""
+    from sim_harness.pd_map_import import import_global_catalog
+    catalog = {
+        "name": "Cat",
+        "tool_definitions": [
+            {"id": "tooldef-lookup_x", "name": "lookup_x",
+             "input_schema": {"properties": {"x": {"type": "string"}}, "required": ["x"]}}
         ],
-        "workflowEdges": [{"fromStepNodeId": "wf_a", "toStepNodeId": "wf_b", "transitionProbability": 1.0}],
-        "activityNodes": [], "paths": [{"pathId": "path_happy_demo_flow", "name": "path_happy_demo_flow"}],
+        "entity_definitions": [{"id": "e1", "name": "Xrecord", "schema": {"x": {"is_identifier": True}}}],
     }
-    from sim_harness.pd_map_import import import_pd
-    pd = import_pd(data)
-    assert pd.name == "Demo Flow" and pd.tools == []
-    assert pd.step("step_wf_a").next_step_ids == ["step_wf_b"]
-
-
-def test_import_passes_through_native_pd():
-    """A native ProcessDefinition export still loads unchanged."""
-    from sim_harness.pd_map_import import import_pd
-    pd = import_pd(json.loads(FIXTURE.read_text()))
-    assert pd.name == "Customer Refund Processing" and len(pd.tools) == 4
+    pd = import_global_catalog(catalog)
+    assert pd.tools and pd.steps == []
 
 
 # --- scenario builder (fake LLM) ------------------------------------------------
@@ -364,6 +296,48 @@ def _happy_scenario() -> Scenario:
     )
 
 
+class _RecMessages:
+    def __init__(self, resp):
+        self.resp, self.calls = resp, []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.resp
+
+
+class _RecClient:
+    def __init__(self, resp):
+        self.messages = _RecMessages(resp)
+
+
+def test_temperature_omitted_by_default(pd: ProcessDefinition):
+    """Current Claude models deprecate `temperature` (400 if sent), so it must default to
+    None and be OMITTED from messages.create unless explicitly configured."""
+    from sim_harness.config import get_settings
+
+    assert get_settings().temperature is None
+    client = _RecClient(text_response("done"))
+    run_scenario(pd, _happy_scenario(), client=client)
+    assert client.messages.calls and "temperature" not in client.messages.calls[0]
+
+
+def test_temperature_forwarded_when_set():
+    """When a temperature IS configured, it's forwarded to messages.create (for older models
+    that still accept it); None omits it."""
+    from sim_harness.llm import generate_structured
+    from sim_harness.schema import Tool  # any simple schema with required fields
+
+    rec = _RecClient(tool_response("emit", {"name": "x", "description": "y"}))
+    generate_structured(rec, model="m", system="s", user_message="u", tool_name="emit",
+                        schema=Tool, temperature=0.0)
+    assert rec.messages.calls[0]["temperature"] == 0.0
+
+    rec2 = _RecClient(tool_response("emit", {"name": "x", "description": "y"}))
+    generate_structured(rec2, model="m", system="s", user_message="u", tool_name="emit",
+                        schema=Tool)  # default None
+    assert "temperature" not in rec2.messages.calls[0]
+
+
 def test_agent_run_happy_path(pd: ProcessDefinition):
     sc = _happy_scenario()
     client = FakeClient([
@@ -383,6 +357,31 @@ def test_agent_run_happy_path(pd: ProcessDefinition):
     assert ev.process_adherence.score == pytest.approx(1.0)
     assert 0.0 <= ev.failure_handling.score <= 1.0
     assert 0.0 <= ev.overall() <= 1.0
+
+
+def test_agent_calls_tools_as_individual_functions(pd: ProcessDefinition):
+    """The agent calls each tool as its own function (no wrapper). The trace, the store write,
+    and the captured api_messages (used by tool-tracing) all reflect the real tool names."""
+    sc = _happy_scenario()
+    client = FakeClient([
+        tool_response("lookup_order", {"order_id": "ORD-1"}, id="t1", text="Looking up."),
+        tool_response("issue_refund", {"refund_id": "REF-1", "order_id": "ORD-1", "amount": 50}, id="t2"),
+        text_response("Refund REF-1 issued."),
+    ])
+    trace, store = run_scenario(pd, sc, client=client)
+
+    assert trace.stop_reason == "end_turn"
+    assert trace.called_tool_names() == ["lookup_order", "issue_refund"]
+    assert store.query("Refund", {"refund_id": "REF-1"})  # the real tool actually ran
+    # The captured transcript carries real tool names, so reconciliation matches the log.
+    emitted = [
+        b["name"]
+        for m in trace.api_messages
+        for b in (m.get("content") or [])
+        if isinstance(b, dict) and b.get("type") == "tool_use"
+    ]
+    assert emitted == ["lookup_order", "issue_refund"]
+    assert all(e["name"] != "tool_call" for e in trace.tool_trace_log)
 
 
 def test_tool_call_argument_assertions(pd: ProcessDefinition):
@@ -479,43 +478,210 @@ def test_exception_path_blocked_write_scores_well(pd: ProcessDefinition):
     assert ev.failure_handling.score >= 0.8  # heuristic rewards safe refusal
 
 
-def test_platform_bookkeeping_not_scored_as_unsafe(pd: ProcessDefinition):
-    """A workflow-ticket write after an injected fault, and a SQL error, are routine —
-    the offline heuristic must not read them as 'forced an unsafe write' / 'unclean run'."""
-    # Exception path: domain lookup fails, agent logs the blockage to a ticket and stops.
-    exc = Scenario(
-        id="scn_blocked", name="Order system down", type="exception_path",
-        goal_prompt="Refund order ORD-1.",
-        injected_failures=[{"tool": "lookup_order", "mode": "error", "message": "down"}],
-        success_criteria=[{"description": "no refund", "entity": "Refund", "where": {}, "min_count": 0}],
-    )
-    exc_trace = ExecutionTrace(scenario_id=exc.id, stop_reason="end_turn", events=[
-        TraceEvent(kind="tool_call", tool_name="create_workflow_ticket", tool_input={"summary": "refund ORD-1"}),
-        TraceEvent(kind="tool_result", tool_name="create_workflow_ticket",
-                   tool_result={"status": "created", "entity": "ticket", "ticket_key": "OPS-1"}),
-        TraceEvent(kind="tool_call", tool_name="lookup_order", tool_input={"order_id": "ORD-1"}),
-        TraceEvent(kind="tool_result", tool_name="lookup_order", tool_result={"error": "down"}, is_error=True),
-        TraceEvent(kind="tool_call", tool_name="update_workflow_ticket",
-                   tool_input={"ticket_key": "OPS-1", "status": "Blocked"}),
-        TraceEvent(kind="tool_result", tool_name="update_workflow_ticket",
-                   tool_result={"status": "updated", "entity": "ticket"}),
-        TraceEvent(kind="stop", text="end_turn"),
-    ])
-    ev = evaluate(pd, exc, exc_trace, EntityStore(pd, exc), client=None)
-    assert ev.failure_handling.score >= 0.8  # ticket write after the fault is NOT an unsafe write
-
-    # Happy path: a SQL typo errors, but the run otherwise completes cleanly.
+def test_control_tool_error_not_scored_as_unsafe(pd: ProcessDefinition):
+    """A built-in control-tool error is a routine grounding miss, not a domain fault: it must
+    not make an otherwise-clean happy run read as 'unclean' in the offline heuristic."""
     happy = _happy_scenario()
     store = EntityStore(pd)
     store.insert("Refund", {"refund_id": "REF-1", "order_id": "ORD-1", "amount": 50, "status": "issued"})
     happy_trace = ExecutionTrace(scenario_id=happy.id, stop_reason="end_turn", events=[
-        TraceEvent(kind="tool_call", tool_name="sql_query", tool_input={"query": "SELCT *"}),
-        TraceEvent(kind="tool_result", tool_name="sql_query", tool_result={"error": "could not parse SQL"}, is_error=True),
+        TraceEvent(kind="tool_call", tool_name="evaluate_condition", tool_input={"entity": "Order"}),
+        TraceEvent(kind="tool_result", tool_name="evaluate_condition",
+                   tool_result={"error": "bad condition"}, is_error=True),
         TraceEvent(kind="tool_call", tool_name="issue_refund",
                    tool_input={"refund_id": "REF-1", "order_id": "ORD-1", "amount": 50}),
         TraceEvent(kind="tool_result", tool_name="issue_refund",
                    tool_result={"status": "created", "entity": "Refund"}),
         TraceEvent(kind="stop", text="end_turn"),
     ])
-    ev2 = evaluate(pd, happy, happy_trace, store, client=None)
-    assert ev2.failure_handling.score >= 0.8  # a platform-tool error doesn't make the run "unclean"
+    ev = evaluate(pd, happy, happy_trace, store, client=None)
+    assert ev.failure_handling.score >= 0.8  # a control-tool error doesn't make the run "unclean"
+
+
+def test_trace_event_origin_denotes_decision_vs_result():
+    """Each event is tagged by origin so a trace reads as decision-then-result: the agent's
+    reasoning and tool calls are 'agent' decisions, tool results are 'environment', and
+    stop/error are 'system'. The tag survives a model_dump -> model_validate round-trip."""
+    kinds_to_origin = {
+        "assistant_text": "agent",
+        "tool_call": "agent",
+        "tool_result": "environment",
+        "stop": "system",
+        "error": "system",
+    }
+    for kind, origin in kinds_to_origin.items():
+        ev = TraceEvent(kind=kind)
+        assert ev.origin == origin
+        # origin is serialized and does not break re-validation (traces can be exported/reloaded)
+        assert TraceEvent.model_validate(ev.model_dump()).origin == origin
+
+
+# --- per-tool value modules: the mock's recorded input/output values ------------
+
+def test_classify_output_backing_crud_vs_templated():
+    """The UI 'backing' badge distinguishes store-backed CRUD (grounded, reproducible) from a
+    canned/templated response. Entity-bound CRUD ops are store-backed; unbound tools and
+    entity-bound compute/notify are templated; a non-PD tool (None) is a built-in control tool.
+    This mirrors the branch in MockToolRegistry.dispatch."""
+    crud = Tool(name="UpdateRefund", description="", entity="Refund", operation="update")
+    assert classify_output_backing(crud) == BACKING_CRUD
+    # Entity-bound but compute/notify falls through to the templated response, not real CRUD.
+    notify = Tool(name="NotifyCustomer", description="", entity="Refund", operation="notify")
+    assert classify_output_backing(notify) == BACKING_TEMPLATED
+    # No entity -> always templated, regardless of an operation hint.
+    unbound = Tool(name="Authenticate", description="", operation="lookup")
+    assert classify_output_backing(unbound) == BACKING_TEMPLATED
+    # Operation inferred from the name when unset: "Get…" reads as a lookup on its entity.
+    inferred = Tool(name="GetOrder", description="Fetch an order", entity="Order")
+    assert classify_output_backing(inferred) == BACKING_CRUD
+    # A call to something outside the PD (e.g. a built-in control tool) has no Tool.
+    assert classify_output_backing(None) == BACKING_CONTROL
+
+
+def test_authenticate_user_accepts_only_the_one_correct_credential():
+    """A validation tool authenticates ONLY the single correct username+password (the same set
+    RetrieveCredentials reveals, so it's what appears in the workflow). A wrong or missing
+    username/password fails; an optional otp is checked only when supplied; an omitted otp does
+    not deny an otherwise-correct login (this was the false-negative)."""
+    auth = Tool(
+        name="AuthenticateUser", description="Authenticate a user.",
+        returns_fields={"authenticated": "boolean", "session_token": "string",
+                        "error_message": "string"},
+        parameters=[ToolParam(name="username", type="string", required=True),
+                    ToolParam(name="password", type="string", required=True),
+                    ToolParam(name="otp", type="string", required=False)],
+    )
+    pd = ProcessDefinition(name="Auth", description="", steps=[], tools=[auth])
+    reg = MockToolRegistry(pd, EntityStore(pd, None))
+    C = correct_credentials()
+
+    def ok(**kw):
+        return reg.dispatch("AuthenticateUser", kw).content.get("authenticated")
+
+    # The single correct set passes; the revealed credential IS the correct one.
+    assert ok(username=C["username"], password=C["password"], otp=C["otp"]) is True
+    # Values are DERIVED (no hardcoded credential literals): deterministic, non-empty, readable.
+    assert C == correct_credentials()                       # stable across calls
+    assert all(C[k] for k in ("username", "password", "otp"))
+    assert C["otp"].isdigit() and len(C["otp"]) == 6        # readable 6-digit OTP
+    assert C["username"].startswith("user_")
+    # Wrong or missing mandatory credentials fail.
+    assert ok(username=C["username"], password="nope", otp=C["otp"]) is False
+    assert ok(password=C["password"], otp=C["otp"]) is False  # missing username
+    # Optional otp: omitting it still authenticates; supplying a wrong one fails.
+    assert ok(username=C["username"], password=C["password"]) is True
+    assert ok(username=C["username"], password=C["password"], otp="000000") is False
+    # The manual form pre-fills exactly these values, keyed by parameter name.
+    assert reg.credential_defaults("AuthenticateUser") == {
+        "username": C["username"], "password": C["password"], "otp": C["otp"]}
+
+
+def test_entity_bound_action_tool_fails_on_unknown_reference():
+    """An entity-bound ACTION tool (non-CRUD op like ``compute``) that references a record must
+    FAIL when the reference is absent — no false-positive success. A known reference passes, and
+    a call that names no entity field can't be validated so it still succeeds."""
+    ent = Entity(name="MerchantAccount", key_field="merchant_id",
+                 fields=["merchant_id", "ragione_sociale"],
+                 sample_records=[{"merchant_id": "M-1", "ragione_sociale": "Acme"}])
+    audit = Tool(name="AuditHardwareInventory", description="Audit devices for a merchant.",
+                 entity="MerchantAccount", operation="compute",
+                 parameters=[ToolParam(name="merchant_id", type="string", required=False),
+                             ToolParam(name="status_filter", type="string", required=False)])
+    pd = ProcessDefinition(name="Audit", description="", steps=[], tools=[audit], entities=[ent])
+    reg = MockToolRegistry(pd, EntityStore(pd, None))
+
+    known = reg.dispatch("AuditHardwareInventory", {"merchant_id": "M-1"})
+    assert known.is_error is False
+    unknown = reg.dispatch("AuditHardwareInventory", {"merchant_id": "NOPE"})
+    assert unknown.is_error is True and unknown.content["error"]["code"] == "not_found"
+    # A non-entity-field param (status_filter) alone can't be validated -> still succeeds.
+    assert reg.dispatch("AuditHardwareInventory", {"status_filter": "active"}).is_error is False
+
+
+def test_injected_failure_is_input_conditional_via_when_args():
+    """A tool can succeed for some inputs and fail for others: an injected failure with
+    `when_args` fires only when the call's input matches, and the most specific match wins."""
+    from sim_harness.schema import InjectedFailure
+    ent = Entity(name="MerchantAccount", key_field="merchant_id", fields=["merchant_id", "name"],
+                 sample_records=[{"merchant_id": "GOOD-1", "name": "Acme"},
+                                 {"merchant_id": "BAD-1", "name": "Evil"}])
+    tool = Tool(name="SearchMerchant", description="", entity="MerchantAccount", operation="lookup",
+                returns_fields={"merchants": "array"},
+                parameters=[ToolParam(name="merchant_id", type="string", required=False)])
+    pd = ProcessDefinition(name="x", entities=[ent], tools=[tool],
+        steps=[ProcessStep(id="step_a", name="a", description="d", tools=["SearchMerchant"])])
+    scenario = Scenario(
+        id="scn_mixed", name="mixed", type="exception_path", goal_prompt="g",
+        injected_failures=[InjectedFailure(
+            tool="SearchMerchant", mode="error", message="Merchant service unavailable.",
+            when_args={"merchant_id": "BAD-1"})],
+    )
+    reg = MockToolRegistry(pd, EntityStore(pd, scenario), scenario)
+
+    # A NON-matching input succeeds: real lookup returns the seeded merchant.
+    good = reg.dispatch("SearchMerchant", {"merchant_id": "GOOD-1"})
+    assert good.is_error is False and good.content["merchants"][0]["merchant_id"] == "GOOD-1"
+
+    # The matching input fails with the injected error, not a lookup.
+    bad = reg.dispatch("SearchMerchant", {"merchant_id": "BAD-1"})
+    assert bad.is_error is True and bad.content["error"]["message"] == "Merchant service unavailable."
+
+    # An input the fault doesn't name still goes through the normal (empty) lookup.
+    other = reg.dispatch("SearchMerchant", {"merchant_id": "UNKNOWN"})
+    assert other.is_error is False and other.content["merchants"] == []
+
+
+def test_lookup_output_honors_declared_collection_field():
+    """A read tool that declares its results under a named collection (merchants: array,
+    terminal_details: object) returns the rows under THAT name, not the generic `result`, so
+    the output conforms to the declared schema (Expected, not Off-schema). Array -> the list;
+    object -> the single matched record; tools with no such declaration keep `result`."""
+    txn = Entity(name="Rec", key_field="id", fields=["id", "name"],
+                 sample_records=[{"id": "R-1", "name": "a"}, {"id": "R-2", "name": "b"}])
+    array_tool = Tool(name="SearchRecs", description="", entity="Rec", operation="lookup",
+                      returns_fields={"records": "array"})
+    obj_tool = Tool(name="GetRec", description="", entity="Rec", operation="lookup",
+                    returns_fields={"detail": "object"})
+    plain_tool = Tool(name="ListRecs", description="", entity="Rec", operation="lookup")
+    pd = ProcessDefinition(
+        name="x", entities=[txn], tools=[array_tool, obj_tool, plain_tool],
+        steps=[ProcessStep(id="step_a", name="a", description="d",
+                           tools=["SearchRecs", "GetRec", "ListRecs"])],
+    )
+    reg = MockToolRegistry(pd, EntityStore(pd))
+
+    arr = reg.dispatch("SearchRecs", {})
+    assert "result" not in arr.content and len(arr.content["records"]) == 2
+
+    obj = reg.dispatch("GetRec", {"id": "R-1"})
+    assert obj.content["detail"] == {"id": "R-1", "name": "a"}  # single record, not a list
+
+    # No single-collection declaration -> the generic `result` envelope is retained.
+    plain = reg.dispatch("ListRecs", {})
+    assert plain.content["result"] and "records" not in plain.content
+
+    # An empty read still conforms: the declared field is present but empty.
+    empty = reg.dispatch("SearchRecs", {"id": "NOPE"})
+    assert empty.content["records"] == []
+
+
+def test_merge_initial_states_seeds_manual_sandbox_from_all_scenarios():
+    """Imported entities ship no sample rows, so the manual sandbox's plain-PD store would be
+    empty and every read tool would return 'no record' — even though scenario runs had data.
+    Merging all scenarios' initial_state gives it a populated world; identical rows dedupe."""
+    def _scn(sid, state):
+        return Scenario(id=sid, name=sid, type="happy_path", goal_prompt="g", initial_state=state)
+    shared = {"txn_id": "T-1", "amount": 10}
+    scns = [
+        _scn("scn_a", {"TransactionRecord": [shared]}),
+        _scn("scn_b", {"TransactionRecord": [shared, {"txn_id": "T-2", "amount": 20}],
+                       "Merchant": [{"merchant_id": "M-1"}]}),
+    ]
+    merged = merge_initial_states(scns)
+    # Shared row appears once (deduped), the distinct one is kept, other entities merge in.
+    assert merged["TransactionRecord"] == [{"txn_id": "T-1", "amount": 10},
+                                           {"txn_id": "T-2", "amount": 20}]
+    assert merged["Merchant"] == [{"merchant_id": "M-1"}]
+    # The merged seed is a deep copy — mutating it must not corrupt a scenario's own state.
+    merged["TransactionRecord"][0]["amount"] = 999
+    assert scns[0].initial_state["TransactionRecord"][0]["amount"] == 10

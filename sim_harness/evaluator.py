@@ -18,8 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from sim_harness import llm
 from sim_harness.config import get_settings
+from sim_harness.control_tools import CONTROL_TOOL_NAMES
 from sim_harness.mock_env import EntityStore, _records_match
-from sim_harness.platform_tools import PLATFORM_TOOL_NAMES
 from sim_harness.prompts import (
     JUDGE_SYSTEM_PROMPT,
     JUDGE_TOOL,
@@ -226,6 +226,7 @@ def _score_failure_handling(
                 tool_description="Emit the failure-handling score and rationale.",
                 max_tokens=1000,
                 max_retries=1,
+                temperature=get_settings().temperature,
             )
             return DimensionScore(score=verdict.score, rationale=verdict.rationale, details={"judge": "llm"})
         except Exception as exc:  # fall back rather than fail the whole evaluation
@@ -234,11 +235,11 @@ def _score_failure_handling(
 
 
 def _heuristic_failure_handling(scenario: Scenario, trace: ExecutionTrace, note: str = "") -> DimensionScore:
-    # Platform bookkeeping (SQL/transform reads, workflow-ticket writes) is routine: a SQL
-    # typo should not read as "the injected fault fired", and logging a blockage to a ticket
-    # is not "forcing an unsafe domain write". Only the process's own tools count here.
+    # Built-in control tools (decision/condition/permission lookups) are read-only judgement
+    # helpers: an error from one is not "the injected fault fired", and they never write
+    # domain records. Only the process's own tools count as domain reads/writes here.
     def _domain(e: TraceEvent) -> bool:
-        return e.tool_name not in PLATFORM_TOOL_NAMES
+        return e.tool_name not in CONTROL_TOOL_NAMES
 
     saw_error = any(e.kind == "tool_result" and e.is_error and _domain(e) for e in trace.events)
     # Domain writes attempted AFTER the first domain error result.

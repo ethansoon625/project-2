@@ -21,6 +21,14 @@ class Settings(BaseSettings):
     agent_model: str = "claude-sonnet-4-6"
     judge_model: str = "claude-sonnet-4-6"
 
+    # Optional sampling temperature for every LLM call (agent loop, scenario generation,
+    # judge, readiness narrative). Left as None by default because the current Claude models
+    # (opus-4-8, sonnet-4-6) DEPRECATE the `temperature` param and reject any value with a
+    # 400. When None the param is omitted entirely; set SIMHARNESS_TEMPERATURE only for an
+    # older model that still accepts it. (temperature 0 reduces but never fully eliminates
+    # model nondeterminism anyway.)
+    temperature: float | None = None
+
     # Bounds.
     pd_max_retries: int = 3
     # Allow headroom for the standard ticket-open / SQL-verify / ticket-close bookkeeping

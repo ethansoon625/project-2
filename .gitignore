@@ -10,5 +10,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+# Saved store snapshots (manual sandbox "Save store state")
+cache/
+
 # OS
 .DS_Store
